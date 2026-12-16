@@ -4,6 +4,13 @@ import SwiftUI
 struct RoutingView: View {
     @EnvironmentObject private var model: AppModel
     @State private var adding: RouteAction?
+    /** «Через VPN»: the address whose server is being chosen. */
+    @State private var picking: PickedRule?
+
+    private struct PickedRule: Identifiable {
+        var entry: String
+        var id: String { entry }
+    }
 
     var body: some View {
         Form {
@@ -26,14 +33,19 @@ struct RoutingView: View {
                     }
                 }
                 ForEach([RouteAction.direct, .proxy, .block]) { action in
-                    RuleSection(action: action, onAdd: { adding = action })
+                    RuleSection(action: action, onAdd: { adding = action }, onPick: { picking = PickedRule(entry: $0) })
                 }
             }
         }
         .navigationTitle("Маршрутизация")
         .navigationBarTitleDisplayMode(.inline)
+        // The sheets are the screen's own, one of each: a modifier put on a Section goes to every row of it,
+        // and several sheets on one state close one another together with the settings they are shown over.
         .sheet(item: $adding) { action in
             AddRulesSheet(action: action).environmentObject(model)
+        }
+        .sheet(item: $picking) { picked in
+            RouteServerSheet(entry: picked.entry).environmentObject(model)
         }
     }
 }
@@ -60,15 +72,10 @@ private struct RuleSection: View {
     @EnvironmentObject private var model: AppModel
     var action: RouteAction
     var onAdd: () -> Void
+    /** «Через VPN»: the button of an address, its server is to be chosen. */
+    var onPick: (String) -> Void
     @State private var showAll = false
     @State private var confirmClear = false
-    /** «Через VPN»: the address whose server is being chosen. */
-    @State private var picking: PickedRule?
-
-    private struct PickedRule: Identifiable {
-        var entry: String
-        var id: String { entry }
-    }
 
     /**
      * «Через VPN»: each address can go through a server of its own. The extension takes that server's config
@@ -98,7 +105,7 @@ private struct RuleSection: View {
                     }
                     if picksServer {
                         Button {
-                            picking = PickedRule(entry: entry)
+                            onPick(entry)
                         } label: {
                             Text(serverLabel(entry)).font(.caption).lineLimit(1).frame(maxWidth: 150)
                         }
@@ -114,17 +121,15 @@ private struct RuleSection: View {
             }
             Button { onAdd() } label: { Label("Добавить", systemImage: "plus") }
             if entries.count > 1 {
+                // The dialog is the button's own, not the section's: see the sheets of the screen.
                 Button("Удалить все", role: .destructive) { confirmClear = true }
+                    .confirmationDialog("Очистить список «\(action.title)»?", isPresented: $confirmClear, titleVisibility: .visible) {
+                        Button("Удалить все", role: .destructive) { model.clearRoutingRules(action) }
+                        Button("Отмена", role: .cancel) {}
+                    } message: {
+                        Text("Будут удалены все записи: \(entries.count).")
+                    }
             }
-        }
-        .confirmationDialog("Очистить список «\(action.title)»?", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("Удалить все", role: .destructive) { model.clearRoutingRules(action) }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            Text("Будут удалены все записи: \(entries.count).")
-        }
-        .sheet(item: $picking) { picked in
-            RouteServerSheet(entry: picked.entry).environmentObject(model)
         }
     }
 
