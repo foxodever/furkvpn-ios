@@ -118,7 +118,8 @@ struct HomeView: View {
     /** Server, plan, announcement, links and the Telegram proxies. */
     private var cards: some View {
         VStack(spacing: 0) {
-            ServerCard(server: model.selectedServer, ping: model.selectedServer.flatMap { model.pings[$0.key] }, onTap: openServers)
+            ServerCard(server: model.selectedServer, ping: model.selectedServer.flatMap { model.pings[$0.key] }, via: vpn.via,
+                       onTap: openServers)
                 // A tap on it is its own whatever the cards below take as theirs.
                 .zIndex(1)
             WhitelistCard { showWhitelist = true }
@@ -280,6 +281,8 @@ private struct TrafficRow: View {
 private struct ServerCard: View {
     var server: ServerEntry?
     var ping: Ping?
+    /** The bypass server the connected one is reached through now (Settings → «Проксировать сервера»). */
+    var via: String?
     /** Opens the list; nil when the list is on screen anyway (wide windows): then it is just a card. */
     var onTap: (() -> Void)?
 
@@ -306,6 +309,9 @@ private struct ServerCard: View {
                     ServerTitle(server: server)
                 } else {
                     Text("—")
+                }
+                if let via {
+                    Text("Через обход: \(via)").font(.caption).foregroundColor(.secondary).lineLimit(1)
                 }
             }
             Spacer()

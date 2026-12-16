@@ -34,6 +34,8 @@ struct PingBridge: Codable, Equatable {
 struct TunnelStats: Codable {
     var up: Int64
     var down: Int64
+    /** Settings → «Проксировать сервера»: the bypass server the connected one is reached through now (its name); nil when it connects by itself. */
+    var via: String?
 }
 
 struct TunnelDebug: Codable {
@@ -70,6 +72,8 @@ struct TunnelPayload: Codable {
      * the extension asks them directly while the VPN is on.
      */
     var probes: [String]?
+    /** Settings → «Kill switch», for a build without shared settings (with them the extension reads the setting itself). */
+    var killSwitch: Bool?
 
     static let key = "payload"
 
@@ -82,7 +86,8 @@ struct TunnelPayload: Codable {
               let raw = Store.config(for: server.key) else { return nil }
         return TunnelPayload(serverKey: server.key, serverName: server.displayName, config: raw, routing: Store.routing,
                              debugMode: debug ? true : nil, servers: Core.subscriptionServers(Store.allConfigs()),
-                             probes: Store.whitelistDetect ? Whitelist.hosts(Store.loadRemoteConfig()?.whitelist ?? WhitelistConfig()) : nil)
+                             probes: Store.whitelistDetect ? Whitelist.hosts(Store.loadRemoteConfig()?.whitelist ?? WhitelistConfig()) : nil,
+                             killSwitch: Store.killSwitch ? true : nil)
     }
 
     func encoded() -> Data { (try? JSONEncoder().encode(self)) ?? Data() }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -37,6 +38,9 @@ type tunnelOptions struct {
 	// The tunnel takes every connection of the phone (includeAllNetworks): the app's pings come in through
 	// this bridge (pingbridge.go).
 	Bridge *pingBridge `json:"bridge"`
+	// The servers of the subscription the addresses of Settings → Routing → «Через VPN» go through
+	// (routing.proxyServers), their raw configs by key (chain.go).
+	RouteServers map[string]string `json:"routeServers"`
 }
 
 // routingOptions are Settings → Routing; missing switches take the app's defaults.
@@ -47,6 +51,9 @@ type routingOptions struct {
 	Direct    []string `json:"direct"`
 	Proxy     []string `json:"proxy"`
 	Block     []string `json:"block"`
+	// An address of «Через VPN» → the key of the server it goes through; the others go through the
+	// connected one.
+	ProxyServers map[string]string `json:"proxyServers"`
 }
 
 func (r *routingOptions) on(v *bool, def bool) bool {
@@ -156,12 +163,16 @@ func buildTunnelConfig(source map[string]any, opts tunnelOptions) map[string]any
 	})
 	// The user's own rules go before the panel's ones.
 	if r := opts.Routing; r.on(r.Enabled, true) {
-		rules = append(rules, userRules(r, templateOutbounds, templateRules, &outbounds)...)
+		// Addresses of «Через VPN» with a server of their own: the servers are brought in first.
+		own := importRouteServers(r, opts.RouteServers, &outbounds, routing, out)
+		rules = append(rules, userRules(r, templateOutbounds, templateRules, &outbounds, own)...)
 	}
 	rules = append(rules, templateRules...)
 	if opts.NoDirect {
 		rules = withoutDirect(rules, outbounds, templateOutbounds, templateRules)
 	}
+	// A chain's own rule (ChainConfig) comes with the template's: before the user's rules and the DNS one.
+	rules = loopRulesFirst(rules)
 	if opts.Bridge.usable() {
 		// After withoutDirect: the pings go straight out even in compatibility mode.
 		rules = append([]any{pingBridgeRule()}, rules...)
@@ -262,8 +273,9 @@ func hasOutboundTag(outbounds []any, tag string) bool {
 
 // userRules are the rules from Settings → Routing: blocked first, then direct (with the LAN and .ru
 // presets), then through VPN. "Through VPN" uses the same route as the panel's catch-all rule, so it
-// also works for auto-select configs with balancers.
-func userRules(r *routingOptions, templateOutbounds []map[string]any, templateRules []any, outbounds *[]any) []any {
+// also works for auto-select configs with balancers; an address with a server of its own goes where own
+// says for that server (importRouteServers).
+func userRules(r *routingOptions, templateOutbounds []map[string]any, templateRules []any, outbounds *[]any, own map[string]routeTarget) []any {
 	tagOf := func(protocol, fallbackTag string) string {
 		for _, ob := range templateOutbounds {
 			if stringOf(ob["protocol"]) == protocol {
@@ -283,22 +295,7 @@ func userRules(r *routingOptions, templateOutbounds []map[string]any, templateRu
 	proxyKey, proxyTag, _ := serverTarget(templateOutbounds, templateRules)
 
 	var result []any
-	for _, action := range []string{"block", "direct", "proxy"} {
-		var entries []string
-		switch action {
-		case "block":
-			entries = append(entries, r.Block...)
-		case "direct":
-			entries = append(entries, r.Direct...)
-			if r.on(r.LanDirect, true) {
-				entries = append(entries, lanRanges...)
-			}
-			if r.on(r.RuDirect, false) {
-				entries = append(entries, ruDomains...)
-			}
-		case "proxy":
-			entries = append(entries, r.Proxy...)
-		}
+	add := func(entries []string, target func() (string, string)) {
 		var ips, domains []any
 		seen := map[string]bool{}
 		for _, e := range entries {
@@ -314,24 +311,49 @@ func userRules(r *routingOptions, templateOutbounds []map[string]any, templateRu
 			}
 		}
 		if len(ips) == 0 && len(domains) == 0 {
-			continue
+			return
 		}
-		key, tag := "outboundTag", ""
-		switch action {
-		case "block":
-			tag = tagOf("blackhole", userBlockTag)
-		case "direct":
-			tag = tagOf("freedom", userDirectTag)
-		case "proxy":
-			key, tag = proxyKey, proxyTag
-		}
+		// An outbound for a list is looked for (and made, when the template has none) only when the list has something.
+		k, t := target()
 		if len(domains) > 0 {
-			result = append(result, map[string]any{"type": "field", "domain": domains, key: tag})
+			result = append(result, map[string]any{"type": "field", "domain": domains, k: t})
 		}
 		if len(ips) > 0 {
-			result = append(result, map[string]any{"type": "field", "ip": ips, key: tag})
+			result = append(result, map[string]any{"type": "field", "ip": ips, k: t})
 		}
 	}
+	add(r.Block, func() (string, string) { return "outboundTag", tagOf("blackhole", userBlockTag) })
+	direct := append([]string(nil), r.Direct...)
+	if r.on(r.LanDirect, true) {
+		direct = append(direct, lanRanges...)
+	}
+	if r.on(r.RuDirect, false) {
+		direct = append(direct, ruDomains...)
+	}
+	add(direct, func() (string, string) { return "outboundTag", tagOf("freedom", userDirectTag) })
+	// Through VPN: the addresses with a server of their own first, server by server, then the rest through
+	// the connected one.
+	byServer := map[string][]string{}
+	var rest []string
+	for _, e := range r.Proxy {
+		if key := r.ProxyServers[e]; key != "" {
+			if _, has := own[key]; has {
+				byServer[key] = append(byServer[key], e)
+				continue
+			}
+		}
+		rest = append(rest, e)
+	}
+	keys := make([]string, 0, len(byServer))
+	for key := range byServer {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		to := own[key]
+		add(byServer[key], func() (string, string) { return to.key, to.tag })
+	}
+	add(rest, func() (string, string) { return proxyKey, proxyTag })
 	return result
 }
 

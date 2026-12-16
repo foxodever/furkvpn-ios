@@ -80,6 +80,7 @@ enum Store {
         whitelistCheck = nil
         whitelistAutoSwitched = nil
         whitelistPrevious = nil
+        chainFailed = []
     }
 
     /**
@@ -216,6 +217,32 @@ enum Store {
     static var pushThroughVPN: Bool {
         get { defaults.object(forKey: "pushThroughVPN") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "pushThroughVPN") }
+    }
+
+    /**
+     * Settings → «Kill switch» (off by default). Without it a core that can't be started again (another network,
+     * server or settings) is tried five more times, and then the VPN goes off: apps go out directly. With it the
+     * tries don't end and the tunnel stays up with nothing getting through.
+     */
+    static var killSwitch: Bool {
+        get { defaults.bool(forKey: "killSwitch") }
+        set { defaults.set(newValue, forKey: "killSwitch") }
+    }
+
+    /** Settings → «Проксировать сервера»: the switch and the user's own choices of servers (Chain.swift). */
+    static var chain: ChainSettings {
+        get { defaults.data(forKey: "chain").flatMap { try? decoder.decode(ChainSettings.self, from: $0) } ?? ChainSettings() }
+        set { defaults.set(try? encoder.encode(newValue), forKey: "chain") }
+    }
+
+    /**
+     * Servers the tunnel couldn't reach through any bypass while white lists are on: white lists move the user
+     * off them the usual way, to the LTE auto-select. Forgotten when white lists end, with the key, and when
+     * the user changes what goes through bypasses.
+     */
+    static var chainFailed: [String] {
+        get { defaults.stringArray(forKey: "chainFailed") ?? [] }
+        set { defaults.set(newValue, forKey: "chainFailed") }
     }
 
     /** The version of the consent text the app asks for now (ConsentView.swift: raise it when the text says more). */

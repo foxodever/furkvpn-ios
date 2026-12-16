@@ -134,11 +134,11 @@ func TestWhitelistTarget(t *testing.T) {
 		{"WHITELIST", "ALL_OK", "lte", "lte", "lte", "wifi"},
 	}
 	for _, c := range cases {
-		if got := WhitelistTarget(c.old, c.now, c.current, servers, "", c.auto, c.previous); got != c.want {
+		if got := WhitelistTarget(c.old, c.now, c.current, servers, "", c.auto, c.previous, false); got != c.want {
 			t.Errorf("%+v: got %q", c, got)
 		}
 	}
-	if got := WhitelistTarget("ALL_OK", "WHITELIST", "nl", `[{"key":"nl","remarks":"NL","kind":"SERVER"}]`, "", "", ""); got != "" {
+	if got := WhitelistTarget("ALL_OK", "WHITELIST", "nl", `[{"key":"nl","remarks":"NL","kind":"SERVER"}]`, "", "", "", false); got != "" {
 		t.Errorf("no LTE server: %q", got)
 	}
 	if got := WhitelistPingServers(servers, ""); got != `["lte","bypass"]` {

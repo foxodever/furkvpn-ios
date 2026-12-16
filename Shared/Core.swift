@@ -106,6 +106,35 @@ enum Core {
         var noDirect = false
         /** The tunnel takes every connection: the app's pings come in through this bridge. */
         var bridge: PingBridge?
+        /**
+         * Settings → Routing → «Через VPN»: the configs of the servers some of its addresses go through, by key
+         * (RoutingSettings.proxyServers says which address through which).
+         */
+        var routeServers: [String: String]?
+    }
+
+    // MARK: Servers through other servers (core/libxray/chain.go)
+
+    /** Something of the server's config can be sent through another server: it has TCP servers the phone connects to itself. */
+    static func chainable(_ raw: String) -> Bool { LibxrayChainable(raw) }
+
+    /**
+     * [raw] with its servers reached through [via], another server of the subscription (a bypass server, an
+     * auto-select for white lists); everything else of it stays. Nil when nothing of it can be sent that way.
+     */
+    static func chain(_ raw: String, via: String) -> String? {
+        let chained = LibxrayChainConfig(raw, via)
+        return chained.isEmpty ? nil : chained
+    }
+
+    /**
+     * Asks [url] through the connected server of the running core (the extension only): [direct] — the way the
+     * server connects by itself, whatever the core sends its traffic through now; otherwise the way the core
+     * runs it. Milliseconds, nil when it didn't answer in time. Blocks for up to [timeoutMs].
+     */
+    static func chainProbe(direct: Bool, url: String, timeoutMs: Int32) -> Int64? {
+        let ms = LibxrayChainProbe(direct, url, timeoutMs)
+        return ms >= 0 ? ms : nil
     }
 
     /**

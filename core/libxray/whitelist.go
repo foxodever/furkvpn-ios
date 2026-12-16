@@ -27,6 +27,15 @@ type whitelistConfig struct {
 	BypassServer  []string `json:"bypassServer"`
 	// While white lists are on, the ping button checks only servers with one of these words.
 	PingServers []string `json:"pingServers"`
+	// Settings → «Проксировать сервера» (chainlist.go). The switch for those who haven't touched it: on
+	// without the key.
+	ChainHome *bool `json:"chainHome"`
+	// The servers that go through a bypass unless the user says otherwise; without the key, the main
+	// server of each country.
+	ChainServers *[]string `json:"chainServers"`
+	// The servers to go through, in the order of the tries; without the key, the auto-selects for white
+	// lists. An empty list: nothing to go through, the setting is unavailable.
+	ChainVia *[]string `json:"chainVia"`
 }
 
 // parseWhitelistConfig reads the "whitelist" block of the app's config; a missing (or broken)
@@ -306,8 +315,9 @@ func nameHasAny(remarks string, words []string) bool {
 // earlier (autoSwitched); one the user picked by hand stays. Back is the server that was chosen before
 // the app moved it (previous), when the subscription still has it — otherwise the Wi-Fi server: a
 // hand-picked country used to come back as auto-select. serversJSON: the selectable servers,
-// [{"key", "remarks", "kind"}].
-func WhitelistTarget(old string, now string, current string, serversJSON string, configJSON string, autoSwitched string, previous string) string {
+// [{"key", "remarks", "kind"}]. chained: the current server is reached through a bypass server while white
+// lists are on (Settings → «Проксировать сервера»), so it stays.
+func WhitelistTarget(old string, now string, current string, serversJSON string, configJSON string, autoSwitched string, previous string, chained bool) string {
 	c := parseWhitelistConfig(configJSON)
 	var servers []whitelistServer
 	_ = json.Unmarshal([]byte(serversJSON), &servers)
@@ -331,7 +341,7 @@ func WhitelistTarget(old string, now string, current string, serversJSON string,
 	}
 	switch {
 	case now == whitelistOn && old != whitelistOn:
-		if nameHasAny(cur.Remarks, c.BypassServer) || nameHasAll(cur.Remarks, c.LteServer) {
+		if chained || nameHasAny(cur.Remarks, c.BypassServer) || nameHasAll(cur.Remarks, c.LteServer) {
 			return ""
 		}
 		return first(c.LteServer)

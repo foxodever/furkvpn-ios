@@ -296,7 +296,8 @@ struct TelegramProxiesSheet: View {
                         HStack {
                             Text([proxy.flag, proxy.title].compactMap { $0 }.joined(separator: " "))
                             Spacer()
-                            Button("Подключить") { openLink(proxy.url) }
+                            // Telegram opens its own links and offers to add the proxy; any other one is a page for the browser.
+                            Button(proxy.telegram ? "Подключить" : "Открыть") { openLink(proxy.url) }
                                 .buttonStyle(.bordered)
                         }
                     }

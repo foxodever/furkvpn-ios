@@ -48,6 +48,12 @@ struct WhitelistConfig: Codable, Equatable {
     var wifiServer: [String]?
     var bypassServer: [String]?
     var pingServers: [String]?
+    /** Settings → «Проксировать сервера» (Chain.swift): the switch for those who haven't touched theirs; on without the key. */
+    var chainHome: Bool?
+    /** The servers that go through a bypass unless the user says otherwise; without the key, the main server of each country. */
+    var chainServers: [String]?
+    /** The servers to go through, in the order of the tries; without the key, the auto-selects for white lists. */
+    var chainVia: [String]?
 
     init() {}
 
@@ -59,9 +65,13 @@ struct WhitelistConfig: Codable, Equatable {
         wifiServer = try? c.decodeIfPresent([String].self, forKey: .wifiServer)
         bypassServer = try? c.decodeIfPresent([String].self, forKey: .bypassServer)
         pingServers = try? c.decodeIfPresent([String].self, forKey: .pingServers)
+        chainHome = try? c.decodeIfPresent(Bool.self, forKey: .chainHome)
+        chainServers = try? c.decodeIfPresent([String].self, forKey: .chainServers)
+        chainVia = try? c.decodeIfPresent([String].self, forKey: .chainVia)
     }
 
-    fileprivate var json: String { (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
+    /** For the core: the lists the API didn't send are left out, and the core's defaults stand for them. */
+    var json: String { (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
 }
 
 enum Whitelist {
@@ -105,11 +115,13 @@ enum Whitelist {
      * White lists on: the LTE server unless a bypass or LTE one is chosen; off: back, only from a bypass server
      * or from the one the app itself chose ([autoSwitched]) — a hand-picked one stays. Back is [previous], the
      * server chosen before the app moved it, or the Wi-Fi server when the subscription no longer has it.
+     * [chained]: the current server is reached through a bypass server while white lists are on (Settings →
+     * «Проксировать сервера»), so it stays.
      */
     static func target(old: WhitelistStatus, new: WhitelistStatus, current: String, servers: [ServerEntry],
-                       config: WhitelistConfig, autoSwitched: String?, previous: String?) -> ServerEntry? {
+                       config: WhitelistConfig, autoSwitched: String?, previous: String?, chained: Bool = false) -> ServerEntry? {
         let key = LibxrayWhitelistTarget(old.rawValue, new.rawValue, current, serversJSON(servers), config.json,
-                                         autoSwitched ?? "", previous ?? "")
+                                         autoSwitched ?? "", previous ?? "", chained)
         return key.isEmpty ? nil : servers.first { $0.key == key }
     }
 
@@ -170,9 +182,13 @@ enum Whitelist {
         let old = Store.whitelistCheck?.status ?? .unknown
         var target: ServerEntry?
         if let info = Store.loadSubscription(), let current = Store.selectedEntry(in: info) {
-            target = Self.target(old: old, new: check.status, current: current.key, servers: info.selectable,
-                                 config: Store.loadRemoteConfig()?.whitelist ?? WhitelistConfig(),
-                                 autoSwitched: Store.whitelistAutoSwitched, previous: Store.whitelistPrevious)
+            let config = Store.loadRemoteConfig()?.whitelist ?? WhitelistConfig()
+            // White lists are over: what no bypass reached under them may be tried again under the next ones.
+            if check.status == .allOk, !Store.chainFailed.isEmpty { Store.chainFailed = [] }
+            // The server goes through a bypass while white lists are on (if it can at all): it stays.
+            let chained = check.status == .whitelist && Chain.proxied(current, in: info, config: config)
+            target = Self.target(old: old, new: check.status, current: current.key, servers: info.selectable, config: config,
+                                 autoSwitched: Store.whitelistAutoSwitched, previous: Store.whitelistPrevious, chained: chained)
             if check.status == .allOk, old != .allOk, target != nil {
                 Store.whitelistAutoSwitched = nil
                 Store.whitelistPrevious = nil
@@ -186,6 +202,27 @@ enum Whitelist {
                 check.switchedTo = target.displayName
             }
         }
+        Store.whitelistCheck = check
+        return target
+    }
+
+    /**
+     * Settings → «Проксировать сервера» didn't work out for the selected server ([Store.chainFailed] has it now):
+     * it answers neither by itself nor through a bypass. While white lists are on, the server is changed as it
+     * was before that setting existed — to the LTE auto-select. Returns the server it switched to.
+     */
+    static func applyChainFailure() -> ServerEntry? {
+        guard Store.whitelistDetect, var check = Store.whitelistCheck, check.status == .whitelist,
+              let info = Store.loadSubscription(), let current = Store.selectedEntry(in: info) else { return nil }
+        let config = Store.loadRemoteConfig()?.whitelist ?? WhitelistConfig()
+        guard let target = Self.target(old: .unknown, new: .whitelist, current: current.key, servers: info.selectable, config: config,
+                                       autoSwitched: Store.whitelistAutoSwitched, previous: Store.whitelistPrevious, chained: false)
+        else { return nil }
+        Store.selectedServer = target.key
+        Store.whitelistAutoSwitched = target.key
+        Store.whitelistPrevious = current.key
+        check.switchedTo = target.displayName
+        check.time = Date()
         Store.whitelistCheck = check
         return target
     }

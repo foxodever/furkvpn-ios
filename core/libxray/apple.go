@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -153,7 +154,15 @@ func observatoryChecks() []serverCheck {
 	if json.Unmarshal([]byte(status), &checks) != nil {
 		return nil
 	}
-	return checks
+	// Not those of the servers the addresses of «Через VPN» go through (chain.go): a few sites going through a
+	// server that stopped answering is no reason to start the whole core again.
+	own := checks[:0]
+	for _, c := range checks {
+		if !strings.HasPrefix(c.Tag, routePrefix) {
+			own = append(own, c)
+		}
+	}
+	return own
 }
 
 func (h *autoSelectHealth) check(afterSleep bool, observe func() []serverCheck, recheck func()) autoSelectResult {

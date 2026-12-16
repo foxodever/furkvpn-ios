@@ -10,6 +10,8 @@ struct SettingsView: View {
     @State private var changeKey = false
     @State private var manual = false
     @State private var scanningTv = false
+    /** «Kill switch» has just been turned on: what it does and what it can't. */
+    @State private var killSwitchInfo = false
     @AppStorage(GlassStyle.key, store: Store.defaults) private var glassStyle = GlassStyle.liquid.rawValue
 
     var body: some View {
@@ -47,6 +49,15 @@ struct SettingsView: View {
                             Text("Свои правила: напрямую, через VPN, блокировать").font(.caption).foregroundColor(.secondary)
                         }
                     }
+                    // The extension reads the bypass servers from the shared files: not in a build without them.
+                    if Chain.available {
+                        NavigationLink(destination: ChainServersView()) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Проксировать сервера")
+                                Text(model.chainCaption).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                    }
                     // A Mac has no such page: VPN is in System Settings → VPN.
                     if !Platform.isMac {
                         Button("Системные настройки VPN") {
@@ -62,6 +73,12 @@ struct SettingsView: View {
                 }
                 Section(footer: Text("iOS сама подключит VPN снова, если он отключится не по вашей команде. Кнопка «Отключить» выключает и это.")) {
                     Toggle("Переподключаться автоматически", isOn: $model.autoReconnect)
+                }
+                Section(footer: Text("Пока VPN не может подключиться, интернет закрыт и не идёт в обход VPN")) {
+                    Toggle("Kill switch", isOn: Binding(get: { model.killSwitch }, set: { on in
+                        model.killSwitch = on
+                        if on { killSwitchInfo = true }
+                    }))
                 }
                 if AllNetworks.available {
                     Section(footer: Text("Уведомления Telegram, WhatsApp, почты и других приложений приходят через VPN, как и остальной трафик телефона. Помогает, когда оператор режет серверы Apple или включает белые списки. Звонки и СМС оператора, AirDrop и часы остаются напрямую. Если VPN включён, он переподключится.")) {
@@ -128,6 +145,11 @@ struct SettingsView: View {
                 Button("Ввести ключ вручную") { manual = true }
                 Button("Отмена", role: .cancel) {}
             }
+            .alert("Kill switch включён", isPresented: $killSwitchInfo) {
+                Button("Понятно", role: .cancel) {}
+            } message: {
+                Text(killSwitchMessage)
+            }
             .sheet(isPresented: $manual) { ManualKeySheet { model.submitKey($0) } }
             .fullScreenCover(isPresented: $scanningTv) {
                 ScannerView(title: "Подключить телевизор", hint: "Наведите камеру телефона на QR-код на экране телевизора") {
@@ -139,6 +161,15 @@ struct SettingsView: View {
         }
         .navigationViewStyle(.stack)
         .sheetGlass()
+    }
+
+    /** What the app's kill switch can't do, iOS's own switch can: it brings the VPN back when iOS itself has stopped it. */
+    private var killSwitchMessage: String {
+        let own = "Если VPN потеряет связь и не сможет переподключиться, интернет останется закрытым, пока VPN не подключится или вы не выключите его сами."
+        let system = model.autoReconnect
+            ? "Когда iOS сама останавливает VPN или устройство только включилось, закрыть интернет приложение не может. На этот случай у вас включено «Переподключаться автоматически»: iOS подключит VPN снова."
+            : "Когда iOS сама останавливает VPN или устройство только включилось, закрыть интернет приложение не может. Включите «Переподключаться автоматически», чтобы iOS в таких случаях подключала VPN снова."
+        return own + "\n\n" + system
     }
 
     private var pingOnOpenFooter: String {

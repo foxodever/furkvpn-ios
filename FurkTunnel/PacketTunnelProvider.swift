@@ -56,7 +56,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /** What stays out of the tunnel's routes: the selected servers and their name servers, then the rest of the subscription. */
     private var excluded: [String] {
         var seen = Set<String>()
-        return (pinned.exclude + subscription.exclude).filter { seen.insert($0).inserted }
+        return (pinned.exclude + routePinned.exclude + subscription.exclude).filter { seen.insert($0).inserted }
     }
     /**
      * Compatibility mode: the probe got no answer past the tunnel (iOS doesn't take this extension for the
@@ -109,6 +109,55 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
      * this bridge instead (core/libxray/pingbridge.go) and go out from here, as the core's own connections do.
      */
     private var bridge: PingBridge?
+    /** How many times the core has been started: a look that spans a restart knows its answers are about another core. On [queue]. */
+    private var coreGeneration = 0
+    /** A restart of the core that failed is tried again: the try waiting for its turn, and how many have failed in a row. On [queue]. */
+    private var retryWork: DispatchWorkItem?
+    private var retryAttempt = 0
+    /** The tunnel is up: its core runs or is about to be started again. On [queue]. */
+    private var alive: Bool { running || retryWork != nil }
+    /**
+     * Settings → «Kill switch»: a core that can't be started again is tried without end, the tunnel up and
+     * letting nothing through. Read from the shared settings, so the switch needs no restart; a build without
+     * them gets it with the start.
+     */
+    private var killSwitch: Bool { Store.groupId != nil ? Store.killSwitch : payload?.killSwitch == true }
+    /** The connected server's config with its addresses written in, by itself; [pinned] is this or this reached through a bypass. */
+    private var pinnedOwn: (config: String, exclude: [String]) = ("", [])
+    /**
+     * Settings → Routing → «Через VPN»: the servers some of its addresses go through — their configs by key, the
+     * addresses written in, and those addresses for the tunnel's routes.
+     */
+    private var routePinned: (configs: [String: String], exclude: [String]) = ([:], [])
+
+    /**
+     * Settings → «Проксировать сервера» (Shared/Chain.swift): what the connected server can be reached through.
+     * Nil when it is not one of those chosen for it, or there is nothing to go through.
+     */
+    private struct ChainPlan {
+        /** "network|server": what is found out about the server holds for the network it was found on. */
+        var choiceKey: String
+        var serverKey: String
+        var serverName: String
+        /** Everything it could go through, best first. */
+        var candidates: [ServerEntry]
+    }
+    private var chain: ChainPlan?
+    /** The bypass server the core reaches the connected one through; nil: by itself. On [queue]. */
+    private var chainVia: ServerEntry?
+    /** How a server is reached on a network ("network|server"), as the last look found: the bypass's key, "" for by itself. On [queue]. */
+    private var chainChoices: [String: String] = [:]
+    /** When no bypass reached a server on a network: they are not tried again for a while. On [queue]. */
+    private var chainFailures: [String: Date] = [:]
+    /** The look is trying this bypass: the core goes through it whatever the choices say. On [queue]. */
+    private var chainTrial: (choiceKey: String, via: String)?
+    /** The look itself is starting the core again: that start needs no look of its own. On [queue]. */
+    private var chainSwitching = false
+    /** The looks block for seconds: a queue of their own. */
+    private let chainQueue = DispatchQueue(label: "com.furkvpn.tunnel.chain")
+    /** The look waiting for its turn. On [chainQueue]. */
+    private var chainWork: DispatchWorkItem?
+    private var chainTimer: DispatchSourceTimer?
 
     private static let tunIPv4 = "172.19.0.1"
     private static let tunDNS = "172.19.0.2"
@@ -133,10 +182,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let deadSleep: TimeInterval = 30 * 60
     private static let autoBestMaxAge: TimeInterval = 10 * 60
     private static let whitelistInterval = 5 * 60
+    /** A restart of the core that failed is tried again after these pauses (as in the Android app). */
+    private static let restartRetry: [TimeInterval] = [1, 3, 10, 30, 60]
+    /** «Проксировать сервера», the Android app's timings: the look after a start of the core… */
+    private static let chainLookAfter: TimeInterval = 1.5
+    /** …how long the server has to answer by itself, and through a bypass… */
+    private static let chainDirectTimeout: Int32 = 4000
+    private static let chainViaTimeout: Int32 = 6000
+    /** …how often a server that goes through a bypass is asked whether it answers by itself again… */
+    private static let chainRecheck = 10 * 60
+    /** …and for how long the bypass servers are left alone after none of them reached it. */
+    private static let chainFailedWait: TimeInterval = 30 * 60
+
+    private static let errorDomain = "com.furkvpn.tunnel"
 
     /** An NSError with the message, so the app gets it through fetchLastDisconnectError. */
     private static func failure(_ message: String) -> NSError {
-        NSError(domain: "com.furkvpn.tunnel", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        NSError(domain: errorDomain, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /** A start that trying again won't fix (no server to start with). */
+    private static func permanent(_ message: String) -> NSError {
+        NSError(domain: errorDomain, code: 2, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private static func isPermanent(_ error: Error) -> Bool {
+        if error is Core.ParseError { return true }
+        let e = error as NSError
+        return e.domain == errorDomain && e.code == 2
     }
 
     /**
@@ -182,9 +255,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         routesLanDirect = Self.lanDirect(payload.routing)
         // While this process still reaches the network: the servers' addresses, to leave them out of the routes.
-        pinned = Core.pinTunnelServers(payload.config)
+        pinnedOwn = Core.pinTunnelServers(payload.config)
+        pinned = pinnedOwn
         // The other servers for the app's pings, and the white list check's sites for the checks.
         subscription = Core.resolveServers((payload.servers ?? []) + (payload.probes ?? []))
+        // What the tunnel borrows from the rest of the subscription: the servers of «Через VPN» and, when
+        // the server is to go through a bypass from the start, the bypass.
+        queue.sync {
+            self.pinRoutes()
+            self.decideChain()
+            self.pinCurrent()
+        }
         LibxrayDebugNote("servers pinned, \(pinned.exclude.count) addresses out of the tunnel, \(subscription.exclude.count) of the subscription")
         let settings = tunnelSettings()
         setTunnelNetworkSettings(settings) { [weak self] error in
@@ -230,6 +311,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.async {
             // A reload still applying the tunnel's settings must not start the core again after this.
             self.stopping = true
+            self.retryWork?.cancel()
+            self.retryWork = nil
             self.pauseWatchdog(forGood: true)
             self.stopWatchers()
             self.stopCore()
@@ -257,6 +340,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /** The extension gives up by itself: the error goes to the app (and to a notification, when they are on). */
     private func giveUp(_ error: Error) {
         gaveUp = true
+        retryWork?.cancel()
+        retryWork = nil
         pauseWatchdog(forGood: true)
         StopNotices.post("FurkVPN отключён", error.localizedDescription)
         WidgetState.change { $0.vpn = .off }
@@ -390,22 +475,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /** Must run on [queue]. */
     private func startCore() throws {
-        guard let payload else { throw Self.failure("Нет данных сервера") }
+        guard let payload else { throw Self.permanent("Нет данных сервера") }
         let fallback = autoBest.flatMap { best in
             best.serverKey == payload.serverKey && Date().timeIntervalSince(best.at) < Self.autoBestMaxAge ? best.tag : nil
         }
         // Warnings too: the app's diagnostics screen shows them (DebugLog).
         let interface = coreInterface
-        let config = try Core.buildTunnelConfig(raw: pinned.config.isEmpty ? payload.config : pinned.config, options: .init(
-            logLevel: "warning", routing: payload.routing, fallback: fallback, interface: interface, noDirect: compat, bridge: bridge))
+        var options = Core.TunnelOptions(logLevel: "warning", routing: payload.routing, fallback: fallback, interface: interface,
+                                         noDirect: compat, bridge: bridge,
+                                         routeServers: routePinned.configs.isEmpty ? nil : routePinned.configs)
         LibxrayDebugNote("bound to \(interface ?? "nothing")\(compat ? ", compatibility mode" : "")")
         if running { stopCore() }
         LibxrayDebugNote("core starting")
+        do {
+            try launch(pinned.config.isEmpty ? payload.config : pinned.config, options)
+        } catch {
+            // What the tunnel borrows from the rest of the subscription (a bypass, the servers of «Через VPN»)
+            // may be what the core didn't take: once more with the connected server alone.
+            guard chainVia != nil || options.routeServers != nil else { throw error }
+            LibxrayDebugNote("start with borrowed servers failed (\(error.localizedDescription)): the connected server alone")
+            chainVia = nil
+            pinned = pinnedOwn
+            options.routeServers = nil
+            try launch(pinned.config.isEmpty ? payload.config : pinned.config, options)
+        }
+        running = true
+        coreGeneration += 1
+        serverKey = payload.serverKey
+        if let via = chainVia { LibxrayDebugNote("\(payload.serverName) through \(via.remarks)") }
+        os_log("core started: %{public}@", log: log, payload.serverName)
+        // Whether the server answers by itself, and through what when it doesn't (the look's own starts need none).
+        if chain != nil, !chainSwitching { scheduleChainLook(after: Self.chainLookAfter) }
+    }
+
+    /** Builds the tunnel's config around [raw] and starts the core with it. Must run on [queue]. */
+    private func launch(_ raw: String, _ options: Core.TunnelOptions) throws {
+        let config = try Core.buildTunnelConfig(raw: raw, options: options)
         let error = LibxrayStartTunnel(config, tunFd)
         if !error.isEmpty { throw Self.failure(error) }
-        running = true
-        serverKey = payload.serverKey
-        os_log("core started: %{public}@", log: log, payload.serverName)
     }
 
     /** Must run on [queue]. Keeps what the core has counted. */
@@ -418,20 +525,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         running = false
     }
 
-    /** Starts the core again on the same tunnel: apps reconnect through it. Must run on [queue]. */
+    /**
+     * Starts the core again on the same tunnel: apps reconnect through it. A start that fails is tried again
+     * after 1, 3, 10, 30 and 60 s, the tunnel staying up meanwhile ("reconnecting"); then the VPN goes off and
+     * apps go out directly — unless «Kill switch» is on: then the tries go on, one a minute, and nothing gets
+     * past the tunnel. What trying again won't fix stops the VPN at once. Must run on [queue].
+     */
     private func restartCore(_ why: String) {
         guard tunFd >= 0, !stopping else { return }
+        retryWork?.cancel()
+        retryWork = nil
         os_log("restarting the core: %{public}@", log: log, why)
         LibxrayDebugNote("restart: \(why)")
         reasserting = true
         do {
             try startCore()
+            retryAttempt = 0
+            reasserting = false
         } catch {
             os_log("restart failed: %{public}@", log: log, type: .error, error.localizedDescription)
+            restartFailed(error)
+        }
+    }
+
+    /** Must run on [queue]. */
+    private func restartFailed(_ error: Error) {
+        let endless = killSwitch
+        guard !Self.isPermanent(error), endless || retryAttempt < Self.restartRetry.count else {
+            LibxrayDebugNote("restart failed, giving up: \(error.localizedDescription)")
             Store.setTunnelError(error.localizedDescription)
             giveUp(error)
+            return
         }
-        reasserting = false
+        let pause = Self.restartRetry[min(retryAttempt, Self.restartRetry.count - 1)]
+        retryAttempt += 1
+        LibxrayDebugNote("restart failed (\(error.localizedDescription)): try \(retryAttempt) in \(Int(pause)) s\(endless ? ", kill switch" : "")")
+        // The tries of a VPN without the kill switch are over by now: this one's go on.
+        if retryAttempt == Self.restartRetry.count + 1 {
+            StopNotices.post("Kill switch", "Интернет закрыт, пока VPN переподключается")
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retryWork = nil
+            // A reload under way starts the core itself.
+            guard !self.stopping, !self.running, !self.reloading else { return }
+            self.restartCore("another try")
+        }
+        retryWork = work
+        queue.asyncAfter(deadline: .now() + pause, execute: work)
     }
 
     private func sampleTraffic() {
@@ -585,6 +726,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         whitelist.setEventHandler { [weak self] in _ = self?.checkWhitelistNow() }
         whitelist.resume()
         whitelistTimer = whitelist
+        // While the server goes through a bypass: does it answer by itself again?
+        let chained = DispatchSource.makeTimerSource(queue: queue)
+        chained.schedule(deadline: .now() + .seconds(Self.chainRecheck), repeating: .seconds(Self.chainRecheck))
+        chained.setEventHandler { [weak self] in
+            guard let self, self.running, self.chainVia != nil else { return }
+            self.scheduleChainLook(after: 0, directOnly: true)
+        }
+        chained.resume()
+        chainTimer = chained
     }
 
     private func stopWatchers() {
@@ -605,6 +755,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         whitelistQueue.async {
             self.whitelistWork?.cancel()
             self.whitelistWork = nil
+        }
+        chainTimer?.cancel()
+        chainTimer = nil
+        chainQueue.async {
+            self.chainWork?.cancel()
+            self.chainWork = nil
         }
     }
 
@@ -662,7 +818,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.settlingSignature = nil
             // Still changing, or the core is not up yet: the next check looks again. (The start may have
             // taken this network as its own since.)
-            guard self.running, now != self.networkSignature, self.currentNetwork() == now else { return }
+            guard self.alive, now != self.networkSignature, self.currentNetwork() == now else { return }
             self.networkSignature = now
             self.compatRechecked = false
             LibxrayDebugNote("network: \(now.isEmpty ? "none" : now)")
@@ -762,7 +918,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case .stats:
             queue.async {
                 if self.running { self.sampleTraffic() }
-                completionHandler?(try? JSONEncoder().encode(TunnelStats(up: self.totalUp, down: self.totalDown)))
+                let via = self.running ? self.chainVia?.displayName : nil
+                completionHandler?(try? JSONEncoder().encode(TunnelStats(up: self.totalUp, down: self.totalDown, via: via)))
             }
         case let .debug(url):
             // The test request takes seconds: not on the core's queue.
@@ -826,7 +983,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /** Must run on [queue]; [done] is called on it. */
     private func applyReload(_ next: TunnelPayload?, newNetwork: Bool, done: @escaping () -> Void) {
-        guard running, !stopping else {
+        // A core waiting for another try is started with the new server or on the new network as well.
+        guard alive, !stopping else {
             done()
             return
         }
@@ -842,7 +1000,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // network alone: until the tunnel has its settings again the name servers may be out of reach, and a
         // lookup that fails would drop the server's addresses from what stays out of the routes.
         let previous = Set(excluded)
-        if let next { pinned = Core.pinTunnelServers(next.config) }
+        let viaBefore = chainVia?.key
+        if let next {
+            pinnedOwn = Core.pinTunnelServers(next.config)
+            pinRoutes()
+        }
+        // «Проксировать сервера»: by itself or through a bypass, as it stands for this server on this network.
+        decideChain()
+        if next != nil || chainVia?.key != viaBefore { pinCurrent() }
         // White list detection turned on or off: its sites in or out of the routes.
         let probesChanged = next.map { ($0.probes ?? []) != probesBefore } ?? false
         if let next, probesChanged {
@@ -853,6 +1018,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let finish = {
             done()
             if probesChanged { self.scheduleWhitelistCheck(after: 2) }
+        }
+        let why: String
+        if newNetwork {
+            why = "network changed"
+        } else if next != nil {
+            why = "settings changed"
+        } else if chainVia?.key != viaBefore {
+            why = "the way to the server changed"
+        } else {
+            why = "asked to"
         }
         let routesChanged = lanDirect != routesLanDirect || Set(excluded) != previous
         if newNetwork {
@@ -868,9 +1043,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Wi-Fi ↔ mobile until the VPN was turned off). Otherwise the settings stay: the core is bound to the
         // phone's interface, and no other client applies them again on a new network.
         guard routesChanged || (newNetwork && compat) else {
-            restartCore(newNetwork ? "network changed" : "settings changed")
-            // restartCore leaves it on when there is no tunnel to start on.
-            reasserting = false
+            restartCore(why)
+            // restartCore leaves it on when there is no tunnel to start on; a start that failed keeps it on
+            // until its next try.
+            if retryWork == nil { reasserting = false }
             finish()
             return
         }
@@ -886,12 +1062,256 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if Self.interfaceName(self.tunFd) == nil, let fd = Self.findTunnelDescriptor() { self.tunFd = fd }
                 // What gets out may be different with the routes on the new network.
                 if newNetwork { self.probeNetwork() }
-                self.restartCore(newNetwork ? "network changed" : "routes changed")
-                // restartCore leaves it on when there is no tunnel to start on.
-                self.reasserting = false
+                self.restartCore(routesChanged && !newNetwork ? "routes changed" : why)
+                // As above.
+                if self.retryWork == nil { self.reasserting = false }
                 finish()
             }
         }
+    }
+
+    // MARK: Servers borrowed from the rest of the subscription
+
+    /**
+     * Settings → Routing → «Через VPN»: the servers some of its addresses go through, from the shared files,
+     * with their addresses written in (the ones resolved at the start, so nothing is looked up through a tunnel
+     * that may not work). Not the connected one: its addresses go with everything else. Must run on [queue].
+     */
+    private func pinRoutes() {
+        routePinned = ([:], [])
+        guard Store.groupId != nil, let payload, payload.routing.enabled,
+              let chosen = payload.routing.proxyServers, !chosen.isEmpty else { return }
+        let keys = Set(payload.routing.proxy.compactMap { chosen[$0] }).subtracting([payload.serverKey])
+        guard !keys.isEmpty else { return }
+        Core.setServerAddresses(subscription.addresses)
+        defer { Core.setServerAddresses([:]) }
+        // The core takes four of them at most (maxRouteServers in core/libxray/chain.go), in this order.
+        for key in keys.sorted().prefix(6) {
+            guard let raw = Store.config(for: key) else { continue }
+            let fresh = Core.pinTunnelServers(raw)
+            routePinned.configs[key] = fresh.config
+            routePinned.exclude += fresh.exclude
+        }
+        LibxrayDebugNote("«Через VPN»: \(routePinned.configs.count) servers of their own")
+    }
+
+    // MARK: «Проксировать сервера»
+
+    /**
+     * What the connected server could go through, when it is one of those chosen for it; nil otherwise, in a
+     * build without shared files, or with nothing to go through. Must run on [queue].
+     */
+    private func chainPlan(_ payload: TunnelPayload) -> ChainPlan? {
+        guard Chain.available, let info = Store.loadSubscription(),
+              let server = info.selectable.first(where: { $0.key == payload.serverKey }) else { return nil }
+        let lists = Chain.lists(info.servers, config: Store.loadRemoteConfig()?.whitelist ?? WhitelistConfig())
+        guard Chain.enabled(Store.chain, lists).contains(server.key), Core.chainable(payload.config) else { return nil }
+        let candidates = (lists.vias[server.key] ?? []).compactMap { key in info.selectable.first { $0.key == key } }
+        guard !candidates.isEmpty else { return nil }
+        return ChainPlan(choiceKey: networkSignature + "|" + server.key, serverKey: server.key, serverName: server.title,
+                         candidates: candidates)
+    }
+
+    /**
+     * How the core should reach the connected server now ([chainVia]): the bypass the look is trying; else what
+     * the last look on this network found; and with nothing known yet, through the best bypass when white
+     * lists are detected (a home server most likely doesn't answer by itself then — the Android app asks it
+     * before the start, on a test core this extension has no memory for) and by itself otherwise. The look
+     * that follows every start puts a wrong guess right. Must run on [queue].
+     */
+    private func decideChain() {
+        chain = payload.flatMap(chainPlan)
+        guard let plan = chain else {
+            chainVia = nil
+            return
+        }
+        let wanted: String
+        if let trial = chainTrial, trial.choiceKey == plan.choiceKey {
+            wanted = trial.via
+        } else if let known = chainChoices[plan.choiceKey] {
+            wanted = known
+        } else if Store.whitelistDetect, Store.whitelistCheck?.status == .whitelist, !chainFailedLately(plan.choiceKey) {
+            wanted = plan.candidates[0].key
+        } else {
+            wanted = ""
+        }
+        chainVia = plan.candidates.first { $0.key == wanted }
+    }
+
+    /** No bypass reached the server on this network a while ago. Must run on [queue]. */
+    private func chainFailedLately(_ choiceKey: String) -> Bool {
+        chainFailures[choiceKey].map { Date().timeIntervalSince($0) < Self.chainFailedWait } ?? false
+    }
+
+    /**
+     * [pinned] as [chainVia] says: the server's own config, or the one that reaches it through the bypass, the
+     * bypass's addresses written in — the ones resolved at the start: with a server that doesn't answer, a
+     * lookup through the tunnel wouldn't either. Must run on [queue].
+     */
+    private func pinCurrent() {
+        guard let via = chainVia else {
+            pinned = pinnedOwn
+            return
+        }
+        let own = pinnedOwn.config.isEmpty ? (payload?.config ?? "") : pinnedOwn.config
+        guard let viaRaw = Store.config(for: via.key), let chained = Core.chain(own, via: viaRaw) else {
+            chainVia = nil
+            pinned = pinnedOwn
+            return
+        }
+        Core.setServerAddresses(subscription.addresses)
+        let fresh = Core.pinTunnelServers(chained)
+        Core.setServerAddresses([:])
+        var seen = Set<String>()
+        pinned = (fresh.config, (pinnedOwn.exclude + fresh.exclude).filter { seen.insert($0).inserted })
+    }
+
+    /** The look [seconds] from now, instead of one that waits already. */
+    private func scheduleChainLook(after seconds: TimeInterval, directOnly: Bool = false) {
+        chainQueue.async {
+            self.chainWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.chainLook(directOnly: directOnly) }
+            self.chainWork = work
+            self.chainQueue.asyncAfter(deadline: .now() + seconds, execute: work)
+        }
+    }
+
+    /**
+     * A look at the connected server, when it can go through a bypass: whether it answers by itself and, when
+     * it doesn't, through which bypass it does; the core is started again when what works is not what it does.
+     * Through a bypass only while the server doesn't answer by itself: that is asked first, always.
+     * [directOnly]: only whether it answers by itself again (the look made now and then while it goes through
+     * a bypass). Unlike the Android app, which tries on test cores outside the tunnel, the questions go through
+     * the running core (Core.chainProbe) — the extension has no memory for a second one — so a bypass is tried
+     * by starting the core through it: nothing gets through the server at that moment anyway.
+     * Runs on [chainQueue]; blocks for seconds.
+     */
+    private func chainLook(directOnly: Bool) {
+        let state = queue.sync { () -> (plan: ChainPlan, via: ServerEntry?, generation: Int)? in
+            guard running, !reloading, !stopping, !networkSignature.isEmpty, let plan = chain else { return nil }
+            return (plan, chainVia, coreGeneration)
+        }
+        guard let state else { return }
+        let plan = state.plan
+        var generation = state.generation
+        var through = state.via
+        let url = Store.loadRemoteConfig()?.delayTestUrl ?? RemoteConfig().delayTestUrl
+        // Something else has started the core again, or it is another server's or network's now: that start
+        // has a look of its own coming.
+        func outdated() -> Bool {
+            queue.sync { !running || stopping || coreGeneration != generation || chain?.choiceKey != plan.choiceKey }
+        }
+        func forgetTrial() {
+            queue.sync { if chainTrial?.choiceKey == plan.choiceKey { chainTrial = nil } }
+        }
+
+        var answers = Core.chainProbe(direct: true, url: url, timeoutMs: Self.chainDirectTimeout) != nil
+        // Without white lists a server that doesn't answer may only be a hiccup of the network: asked once more
+        // before it is sent through anything.
+        if !answers, !directOnly, through == nil, Store.whitelistCheck?.status != .whitelist {
+            answers = Core.chainProbe(direct: true, url: url, timeoutMs: Self.chainDirectTimeout) != nil
+        }
+        if outdated() { return }
+        if answers {
+            queue.sync {
+                chainChoices[plan.choiceKey] = ""
+                chainFailures[plan.choiceKey] = nil
+                chainTrial = nil
+            }
+            if through != nil {
+                LibxrayDebugNote("\(plan.serverName) answers by itself again")
+                _ = chainSwitch(plan, trial: nil)
+            }
+            return
+        }
+        if directOnly { return }
+        // Nothing got through a while ago: the bypass servers are spared another round.
+        if queue.sync(execute: { chainFailedLately(plan.choiceKey) }) { return }
+
+        // The one the core goes through now first, then the rest, best first.
+        let order = (through.map { [$0] } ?? []) + plan.candidates.filter { $0.key != through?.key }
+        for via in order {
+            if via.key != through?.key {
+                guard let switched = chainSwitch(plan, trial: via) else {
+                    forgetTrial()
+                    return
+                }
+                generation = switched.generation
+                through = switched.via
+                // The subscription has lost this one's config, or the core didn't take it.
+                if through?.key != via.key { continue }
+            }
+            let ms = Core.chainProbe(direct: false, url: url, timeoutMs: Self.chainViaTimeout)
+            if outdated() {
+                forgetTrial()
+                return
+            }
+            LibxrayDebugNote("\(plan.serverName) doesn't answer by itself; through \(via.remarks): \(ms.map { "\($0) ms" } ?? "no answer")")
+            if ms != nil {
+                queue.sync {
+                    if chainChoices.count > 64 { chainChoices.removeAll() }
+                    chainChoices[plan.choiceKey] = via.key
+                    chainFailures[plan.choiceKey] = nil
+                    chainTrial = nil
+                }
+                return
+            }
+        }
+
+        // No bypass reached it.
+        let stillThrough = through != nil
+        queue.sync {
+            if chainFailures.count > 64 { chainFailures.removeAll() }
+            chainFailures[plan.choiceKey] = Date()
+            chainTrial = nil
+            // Nothing works: no reason to keep the bypass servers busy with it.
+            if stillThrough { chainChoices[plan.choiceKey] = "" }
+        }
+        LibxrayDebugNote("\(plan.serverName): no bypass reached it")
+        // White lists then change the server the way they did before this setting (on the white lists' queue:
+        // a check of theirs may be moving the server right now).
+        let moved: ServerEntry? = whitelistQueue.sync {
+            guard !Store.chainFailed.contains(plan.serverKey) else { return nil }
+            Store.chainFailed.append(plan.serverKey)
+            return Whitelist.applyChainFailure()
+        }
+        if let moved {
+            let done = DispatchSemaphore(value: 0)
+            queue.async {
+                self.reload(TunnelPayload.fromStore()) { done.signal() }
+            }
+            _ = done.wait(timeout: .now() + 10)
+            SharedChange.post()
+            StopNotices.post("Включены белые списки", "Переключили на \(moved.displayName)")
+        } else if stillThrough {
+            _ = chainSwitch(plan, trial: nil)
+        }
+    }
+
+    /**
+     * Starts the core again for the look: through [via] to try it, or (nil) the way the choices say now.
+     * Returns the new core's number and what it goes through; nil when the tunnel has moved on meanwhile
+     * (stopping, another server or network, a reload of its own under way). From [chainQueue]; waits for the
+     * restart.
+     */
+    private func chainSwitch(_ plan: ChainPlan, trial via: ServerEntry?) -> (generation: Int, via: ServerEntry?)? {
+        let done = DispatchSemaphore(value: 0)
+        var result: (generation: Int, via: ServerEntry?)?
+        queue.async {
+            guard self.running, !self.stopping, !self.reloading, self.chain?.choiceKey == plan.choiceKey else {
+                done.signal()
+                return
+            }
+            if let via { self.chainTrial = (plan.choiceKey, via.key) }
+            self.chainSwitching = true
+            self.reload(nil) {
+                self.chainSwitching = false
+                if self.running, self.chain?.choiceKey == plan.choiceKey { result = (self.coreGeneration, self.chainVia) }
+                done.signal()
+            }
+        }
+        _ = done.wait(timeout: .now() + 20)
+        return queue.sync { result }
     }
 
     // MARK: White lists
@@ -936,8 +1356,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             noInternetChecks = 0
         }
+        let before = Store.whitelistCheck?.status ?? .unknown
         guard let target = Whitelist.apply(&check) else {
             SharedChange.post()
+            // White lists have come or gone and the server stays: whether it answers by itself, and through
+            // what when it doesn't, is asked again («Проксировать сервера»).
+            if check.status != before, check.status == .whitelist || check.status == .allOk,
+               queue.sync(execute: { chain != nil }) {
+                scheduleChainLook(after: Self.chainLookAfter)
+            }
             return check
         }
         // The server the check chose (Store.selectedServer now): the core moves to it.

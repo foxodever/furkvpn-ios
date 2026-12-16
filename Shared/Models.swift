@@ -83,16 +83,22 @@ struct AppLink: Codable, Hashable {
     var url: String
 }
 
-/** A proxy Telegram adds from its link (https://t.me/proxy, /socks, /webproxy or tg://). */
+/**
+ * A proxy for Telegram: a link Telegram adds it from (https://t.me/proxy, /socks, /webproxy or tg://), or any
+ * other link, say a page that lists the proxies, which opens in the browser.
+ */
 struct TelegramProxy: Codable, Hashable {
     var title: String
     var url: String
     var flag: String?
 
+    private var link: String { url.trimmingCharacters(in: .whitespaces).lowercased() }
+
+    /** Telegram itself opens the link and offers to add the proxy. */
+    var telegram: Bool { ["https://t.me/", "https://telegram.me/", "tg://"].contains { link.hasPrefix($0) } }
+
     var valid: Bool {
-        let u = url.trimmingCharacters(in: .whitespaces).lowercased()
-        return !title.trimmingCharacters(in: .whitespaces).isEmpty
-            && ["https://t.me/", "https://telegram.me/", "tg://"].contains { u.hasPrefix($0) }
+        !title.trimmingCharacters(in: .whitespaces).isEmpty && (telegram || ["https://", "http://"].contains { link.hasPrefix($0) })
     }
 }
 
@@ -217,6 +223,21 @@ struct RoutingSettings: Codable, Equatable {
     var direct: [String] = []
     var proxy: [String] = []
     var block: [String] = []
+    /**
+     * «Через VPN»: the server an address goes through, by the address as the list has it — the server's key in
+     * the subscription. An address without one goes through the connected server, like everything else. Kept
+     * apart from the lists (and optional: the settings saved by earlier versions don't have it).
+     */
+    var proxyServers: [String: String]?
+
+    /** The key of the server [entry] of «Через VPN» goes through; nil for the connected one. */
+    func server(for entry: String) -> String? { proxyServers?[entry] }
+
+    mutating func setServer(_ key: String?, for entry: String) {
+        var servers = proxyServers ?? [:]
+        servers[entry] = key
+        proxyServers = servers.isEmpty ? nil : servers
+    }
 
     func rules(_ action: RouteAction) -> [String] {
         switch action {
@@ -232,6 +253,11 @@ struct RoutingSettings: Codable, Equatable {
         case .direct: direct = entries
         case .proxy: proxy = entries
         }
+        // An address that left «Через VPN» takes its server with it.
+        if let servers = proxyServers {
+            let kept = servers.filter { proxy.contains($0.key) }
+            proxyServers = kept.isEmpty ? nil : kept
+        }
     }
 
     /** Adds entries to one list and takes them out of the other two. */
@@ -242,6 +268,30 @@ struct RoutingSettings: Codable, Equatable {
         var list = rules(action)
         for e in entries where !list.contains(e) { list.append(e) }
         setRules(action, list)
+    }
+}
+
+/**
+ * Settings → «Проксировать сервера». [chosen]: what the user set the switch to, nil while they haven't touched
+ * it (then it stands as the API says, and goes off when the API turns it off). [on] and [off] are the user's
+ * own choices on top of the servers that are on by themselves (Chain.swift): servers turned on that aren't,
+ * and the other way round.
+ */
+struct ChainSettings: Codable, Equatable {
+    var chosen: Bool?
+    var on: [String] = []
+    var off: [String] = []
+
+    /** The user has changed something: «Сбросить» is there to undo it. */
+    var touched: Bool { chosen != nil || !on.isEmpty || !off.isEmpty }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chosen = try? c.decodeIfPresent(Bool.self, forKey: .chosen)
+        on = (try? c.decodeIfPresent([String].self, forKey: .on)) ?? []
+        off = (try? c.decodeIfPresent([String].self, forKey: .off)) ?? []
     }
 }
 

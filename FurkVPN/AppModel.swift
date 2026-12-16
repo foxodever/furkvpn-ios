@@ -110,6 +110,24 @@ final class AppModel: ObservableObject {
             Task { await vpn.profileSettingsChanged() }
         }
     }
+    /** Settings → «Kill switch»: the extension reads it from the shared settings (a build without them gets it with the server). */
+    @Published var killSwitch: Bool {
+        didSet {
+            guard killSwitch != oldValue else { return }
+            Store.killSwitch = killSwitch
+            if Store.groupId == nil { scheduleReload() }
+        }
+    }
+    /** Settings → «Проксировать сервера»: the switch and the user's own choices of servers (Shared/Chain.swift). */
+    @Published var chain: ChainSettings {
+        didSet {
+            guard chain != oldValue else { return }
+            Store.chain = chain
+            // What no bypass reached is tried again with the new choices.
+            Store.chainFailed = []
+            scheduleReload()
+        }
+    }
     /** Until it is given nothing is sent anywhere: no config, subscription or account requests, no connecting. */
     @Published private(set) var consent: Consent
     /** The account of the key as the site sees it, and whether a plan can be bought in the App Store now. */
@@ -159,6 +177,8 @@ final class AppModel: ObservableObject {
         notifyStops = Store.notifyStops
         autoReconnect = Store.autoReconnect
         pushThroughVPN = Store.pushThroughVPN
+        killSwitch = Store.killSwitch
+        chain = Store.chain
         consent = Store.consentVersion >= Store.consentCurrent ? .given : Store.consentDeclined ? .declined : .ask
         // Every stored property has its value by now: the rest may read them.
         AppApi.host = config.site.apiDomain
@@ -318,10 +338,13 @@ final class AppModel: ObservableObject {
         guard let url = URL(string: Http.apiBase + "/api/v1/config"),
               let answer = try? await Http.get(url), (200..<300).contains(answer.1.statusCode),
               let decoded = try? JSONDecoder().decode(RemoteConfig.self, from: answer.0) else { return }
+        let whitelistBefore = config.whitelist
         config = decoded.sanitized()
         AppApi.host = config.site.apiDomain
         configFetchedAt = Date()
         Store.saveRemoteConfig(config)
+        // The API's say about «Проксировать сервера» (and the sites of the white list check) reaches a running tunnel.
+        if config.whitelist != whitelistBefore { scheduleReload() }
     }
 
     private func refreshAccount(_ subscriptionUrl: String, force: Bool = false) async {
@@ -539,10 +562,48 @@ final class AppModel: ObservableObject {
         let downloaded = try await SubscriptionLoader.download(key, config: config)
         let info = SubscriptionLoader.info(for: key, downloaded)
         let oldConfig = selectedServer.flatMap { Store.config(for: $0.key) }
+        let borrowed = vpn.isActive ? borrowedServers : []
+        let oldBorrowed = borrowed.map { Store.config(for: $0) }
         Store.saveSubscription(info, configs: downloaded.configs)
         subscription = info
-        // The tunnel is rebuilt when the selected server's config changed.
-        if vpn.isActive, let server = selectedServer, Store.config(for: server.key) != oldConfig { await vpn.reload() }
+        // The tunnel is rebuilt when the selected server's config changed, or that of a server it borrows.
+        if vpn.isActive, let server = selectedServer,
+           Store.config(for: server.key) != oldConfig || borrowed.map({ Store.config(for: $0) }) != oldBorrowed {
+            await vpn.reload()
+        }
+    }
+
+    // MARK: Servers borrowed by the tunnel
+
+    private var chainListsCache: (fetchedAt: Date, whitelist: WhitelistConfig, lists: ChainLists)?
+
+    /** What the core says about «Проксировать сервера» for this subscription and the API's lists. */
+    var chainLists: ChainLists {
+        guard let info = subscription else { return .none }
+        if let cache = chainListsCache, cache.fetchedAt == info.fetchedAt, cache.whitelist == config.whitelist { return cache.lists }
+        let lists = Chain.lists(info.servers, config: config.whitelist)
+        chainListsCache = (info.fetchedAt, config.whitelist, lists)
+        return lists
+    }
+
+    /** The row of the settings: for how many servers it is on, or why it is not. */
+    var chainCaption: String {
+        let lists = chainLists
+        if lists.vias.isEmpty { return "Экспериментально. В вашей подписке нет серверов-обходов" }
+        let count = Chain.enabled(chain, lists).count
+        if count == 0 { return "Экспериментально. Если домашний сервер не отвечает, а обходы работают, подключаемся к нему через обход" }
+        let one = count % 10 == 1 && count % 100 != 11
+        return "Экспериментально. Включено для \(count) \(one ? "сервера" : "серверов")"
+    }
+
+    /** The servers the tunnel borrows next to the selected one: those of «Через VPN» and the bypasses the selected one may go through. */
+    private var borrowedServers: [String] {
+        var keys = Set((routing.proxyServers ?? [:]).values)
+        if Chain.available, let server = selectedServer {
+            let lists = chainLists
+            if Chain.enabled(chain, lists).contains(server.key) { keys.formUnion(lists.vias[server.key] ?? []) }
+        }
+        return keys.sorted()
     }
 
     func refreshSubscription(showMessage: Bool) {
@@ -747,17 +808,22 @@ final class AppModel: ObservableObject {
     /** Servers whose ping is being measured right now. Queued ones aren't here. */
     private var measuring = Set<String>()
 
-    /** Pressed again while pinging: starts over, like Happ. */
-    func testPings() {
+    /**
+     * Pressed again while pinging: starts over, like Happ. [only]: just these servers, whatever the white
+     * lists say (a section's button: asked for by name, as a long press on one server is).
+     */
+    func testPings(only: [ServerEntry]? = nil) {
         guard let info = subscription else { return }
         pingTask?.cancel()
         pingRun += 1
         let run = pingRun
-        var servers = info.servers.filter(\.pingable)
-        if pingWhitelistOnly {
+        var servers = (only ?? info.servers).filter(\.pingable)
+        if only == nil, pingWhitelistOnly {
             let keys = Whitelist.pingKeys(info.servers, config: config.whitelist)
             servers = servers.filter { keys.contains($0.key) }
         }
+        // What the run before left in its queue has nobody to measure it now.
+        for (key, ping) in pings where ping == .testing && !measuring.contains(key) { pings[key] = nil }
         pinging = true
         for s in servers { pings[s.key] = .testing }
         pingTask = Task {
@@ -843,5 +909,10 @@ final class AppModel: ObservableObject {
 
     func clearRoutingRules(_ action: RouteAction) {
         routing.setRules(action, [])
+    }
+
+    /** «Через VPN»: [entry] goes through the server with this key from now on; nil — through the connected one. */
+    func setRoutingServer(_ key: String?, for entry: String) {
+        routing.setServer(key, for: entry)
     }
 }

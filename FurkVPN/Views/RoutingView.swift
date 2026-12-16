@@ -62,6 +62,25 @@ private struct RuleSection: View {
     var onAdd: () -> Void
     @State private var showAll = false
     @State private var confirmClear = false
+    /** «Через VPN»: the address whose server is being chosen. */
+    @State private var picking: PickedRule?
+
+    private struct PickedRule: Identifiable {
+        var entry: String
+        var id: String { entry }
+    }
+
+    /**
+     * «Через VPN»: each address can go through a server of its own. The extension takes that server's config
+     * from the shared files: not in a build without them.
+     */
+    private var picksServer: Bool { action == .proxy && Store.groupId != nil && model.subscription != nil }
+
+    /** The button of an address: the server it goes through. */
+    private func serverLabel(_ entry: String) -> String {
+        guard let key = model.routing.server(for: entry) else { return "Текущий" }
+        return model.subscription?.selectable.first { $0.key == key }?.displayName ?? "Не найден"
+    }
 
     var body: some View {
         let entries = model.routing.rules(action)
@@ -76,6 +95,14 @@ private struct RuleSection: View {
                     Spacer()
                     if let kind = kindLabel(entry) {
                         Text(kind).font(.caption).foregroundColor(.secondary)
+                    }
+                    if picksServer {
+                        Button {
+                            picking = PickedRule(entry: entry)
+                        } label: {
+                            Text(serverLabel(entry)).font(.caption).lineLimit(1).frame(maxWidth: 150)
+                        }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
@@ -96,6 +123,9 @@ private struct RuleSection: View {
         } message: {
             Text("Будут удалены все записи: \(entries.count).")
         }
+        .sheet(item: $picking) { picked in
+            RouteServerSheet(entry: picked.entry).environmentObject(model)
+        }
     }
 
     private func kindLabel(_ entry: String) -> String? {
@@ -103,6 +133,86 @@ private struct RuleSection: View {
         if entry.hasPrefix("full:") { return "точно" }
         if entry.hasPrefix("regexp:") { return "regexp" }
         return nil
+    }
+}
+
+/** «Через VPN»: which server an address goes through — the connected one, or any of the subscription. */
+private struct RouteServerSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    var entry: String
+
+    private struct ServerGroup: Identifiable {
+        var id: String
+        var title: String?
+        var servers: [ServerEntry]
+    }
+
+    /** The subscription's servers under its section headers. */
+    private var groups: [ServerGroup] {
+        var result: [ServerGroup] = []
+        var current = ServerGroup(id: "top", title: nil, servers: [])
+        for server in model.subscription?.servers ?? [] {
+            if server.kind == .separator {
+                if !current.servers.isEmpty { result.append(current) }
+                current = ServerGroup(id: server.key, title: server.title, servers: [])
+            } else {
+                current.servers.append(server)
+            }
+        }
+        if !current.servers.isEmpty { result.append(current) }
+        return result
+    }
+
+    var body: some View {
+        let chosen = model.routing.server(for: entry)
+        NavigationView {
+            List {
+                Section(footer: Text("«\(Core.routeDisplay(entry))» пойдёт через выбранный сервер, а всё остальное — через тот, к которому вы подключены.")) {
+                    Button {
+                        pick(nil)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Текущий").foregroundColor(.primary)
+                                Text("Тот, к которому вы подключены").font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if chosen == nil { Image(systemName: "checkmark").foregroundColor(.accentColor) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(groups) { group in
+                    Section(header: group.title.map { Text($0) }) {
+                        ForEach(group.servers) { server in
+                            Button {
+                                pick(server.key)
+                            } label: {
+                                HStack {
+                                    ServerTitle(server: server)
+                                    Spacer()
+                                    if chosen == server.key { Image(systemName: "checkmark").foregroundColor(.accentColor) }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Через какой сервер")
+            .navigationBarTitleDisplayMode(.inline)
+            .barItem(.cancellationAction) { Button("Отмена") { dismiss() } }
+        }
+        .navigationViewStyle(.stack)
+        .sheetGlass()
+    }
+
+    private func pick(_ key: String?) {
+        model.setRoutingServer(key, for: entry)
+        dismiss()
     }
 }
 

@@ -235,8 +235,9 @@ struct PlanSheet: View {
 
     private var paymentNote: String {
         guard let store = account?.appstore else { return "" }
-        let date = Format.date(store.expiresAt)
-        let note = store.autoRenew ? "Подписка App Store продлится \(date)." : "Автопродление в App Store выключено: тариф действует до \(date)."
+        // The long date ends with its own period in Russian ("16 декабря 2026 г."): no second one after it.
+        let date = Format.date(store.expiresAt).trimmingCharacters(in: CharacterSet(charactersIn: ".")) + "."
+        let note = store.autoRenew ? "Подписка App Store продлится \(date)" : "Автопродление в App Store выключено: тариф действует до \(date)"
         return store.sandbox ? note + " Это тестовая покупка, деньги не списаны." : note
     }
 

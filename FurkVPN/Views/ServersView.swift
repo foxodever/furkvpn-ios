@@ -130,7 +130,7 @@ struct ServerList: View {
                 }
             }
             ForEach(sections) { section in
-                Section(header: section.title.map { Text($0) }) {
+                Section(header: section.title.map { header($0, section.servers) }) {
                     ForEach(section.servers) { server in
                         row(server).listRowBackground(inPane ? Color.paneRow : nil)
                     }
@@ -148,6 +148,32 @@ struct ServerList: View {
         .task {
             // The first look at the list checks the servers, like the Android app (unless turned off in Settings).
             if model.pingOnOpen, model.pings.isEmpty { model.testPings() }
+        }
+    }
+
+    /** A section's name and the button that checks its servers alone (the ones the tab shows). */
+    private func header(_ title: String, _ servers: [ServerEntry]) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+            Spacer()
+            // Stays enabled while pinging: pressing it again starts over.
+            Button { model.testPings(only: servers) } label: {
+                ZStack {
+                    if servers.contains(where: { model.pings[$0.key] == .testing }) {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "bolt.horizontal.circle").font(.body)
+                    }
+                }
+                .frame(width: 44, height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            // The header stays as tall as its text: the button reaches past it.
+            .padding(.vertical, -5)
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Проверить пинг: \(title)")
+            .help("Проверить пинг этого раздела")
         }
     }
 

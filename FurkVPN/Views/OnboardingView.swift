@@ -87,9 +87,6 @@ struct OnboardingView: View {
                         wideButton("Сканировать QR-код", icon: "qrcode.viewfinder") { scanning = true }
                     }
                     wideButton("Добавить из Telegram", icon: "paperplane.fill") { openLink(model.config.telegramBotUrl) }
-                    Text("Бот пришлёт ссылку — просто нажмите на неё")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                     // The site's page that adds the key to the app, a code by email or Sign in with Apple.
                     wideButton("Войти через сайт", icon: "globe") { signingIn = true }
                     #if PURCHASES

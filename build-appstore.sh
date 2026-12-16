@@ -9,8 +9,9 @@
 # The build number must be new for every upload: CURRENT_PROJECT_VERSION in project.yml.
 #
 # FURK_VARIANT=open makes the build without App Store purchases, for outside TestFlight testers (a TestFlight
-# purchase is free): build number one more than in project.yml, → build/appstore-open/FurkVPN.ipa. The build
-# with purchases goes to the inside testers and to App Review only.
+# purchase is free): build number one less than in project.yml, → build/appstore-open/FurkVPN.ipa. The build
+# with purchases goes to the inside testers and to App Review only; its number is the higher one, so
+# TestFlight offers it as the latest to the inside testers, who see every build.
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT=build/appstore
@@ -18,8 +19,8 @@ VARIANT=()
 if [ "${FURK_VARIANT:-}" = open ]; then
   OUT=build/appstore-open
   NUMBER=$(sed -n 's/^ *CURRENT_PROJECT_VERSION: *"\([0-9]*\)".*/\1/p' project.yml | head -n 1)
-  VARIANT=("FURK_PURCHASES=" "CURRENT_PROJECT_VERSION=$((NUMBER + 1))")
-  echo "Without purchases, build $((NUMBER + 1))"
+  VARIANT=("FURK_PURCHASES=" "CURRENT_PROJECT_VERSION=$((NUMBER - 1))")
+  echo "Without purchases, build $((NUMBER - 1))"
 fi
 TEAM=2N5KR68546
 ASC_KEY_ID=${ASC_KEY_ID:-THDL4U93NN}

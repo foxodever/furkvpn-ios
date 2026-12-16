@@ -111,6 +111,11 @@ final class VPNController: ObservableObject {
     }
 
     @Published private(set) var state: State = .idle
+    /**
+     * Settings → «Проксировать сервера»: the bypass server the connected one is reached through now (its name),
+     * as the extension tells with the traffic; nil when it connects by itself.
+     */
+    @Published private(set) var via: String?
     /** The last start of the tunnel, to tell its error from older ones. */
     private(set) var startedAt = Date.distantPast
     var onError: ((String) -> Void)?
@@ -201,6 +206,7 @@ final class VPNController: ObservableObject {
         case .disconnecting: state = .stopping
         default: state = .idle
         }
+        if !isConnected, via != nil { via = nil }
         if state == .idle, previous != .idle {
             if !userStopped { reportDisconnect(connection) }
             userStopped = false
@@ -394,8 +400,9 @@ final class VPNController: ObservableObject {
         #if DEMO
         if Demo.on { return Demo.stats }
         #endif
-        guard let data = await send(.stats) else { return nil }
-        return try? JSONDecoder().decode(TunnelStats.self, from: data)
+        guard let data = await send(.stats), let stats = try? JSONDecoder().decode(TunnelStats.self, from: data) else { return nil }
+        if stats.via != via { via = stats.via }
+        return stats
     }
 
     /**
