@@ -911,6 +911,11 @@ final class AppModel: ObservableObject {
         routing.setRules(action, [])
     }
 
+    /** An entry edited: [entries] in the place of [old], with the server it went through. */
+    func replaceRoutingRule(_ old: String, with entries: [String], in action: RouteAction) {
+        routing.replace(old, with: entries, in: action)
+    }
+
     /** «Через VPN»: [entry] goes through the server with this key from now on; nil — through the connected one. */
     func setRoutingServer(_ key: String?, for entry: String) {
         routing.setServer(key, for: entry)

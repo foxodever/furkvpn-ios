@@ -269,6 +269,30 @@ struct RoutingSettings: Codable, Equatable {
         for e in entries where !list.contains(e) { list.append(e) }
         setRules(action, list)
     }
+
+    /**
+     * An entry edited: [entries] stand in the place of [old] and leave the other two lists. A typo fixed is
+     * still the same site, so they keep the server [old] of «Через VPN» went through.
+     */
+    mutating func replace(_ old: String, with entries: [String], in action: RouteAction) {
+        var list = rules(action)
+        guard let at = list.firstIndex(of: old) else {
+            add(entries, to: action)
+            return
+        }
+        let server = action == .proxy ? server(for: old) : nil
+        for other in RouteAction.allCases where other != action {
+            setRules(other, rules(other).filter { !entries.contains($0) })
+        }
+        list.remove(at: at)
+        var fresh: [String] = []
+        for e in entries where !list.contains(e) && !fresh.contains(e) { fresh.append(e) }
+        list.insert(contentsOf: fresh, at: at)
+        setRules(action, list)
+        if let server {
+            for e in entries { setServer(server, for: e) }
+        }
+    }
 }
 
 /**

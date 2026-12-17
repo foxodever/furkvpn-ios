@@ -6,10 +6,18 @@ struct RoutingView: View {
     @State private var adding: RouteAction?
     /** «Через VPN»: the address whose server is being chosen. */
     @State private var picking: PickedRule?
+    /** The entry being edited. */
+    @State private var editing: EditedRule?
 
     private struct PickedRule: Identifiable {
         var entry: String
         var id: String { entry }
+    }
+
+    private struct EditedRule: Identifiable {
+        var action: RouteAction
+        var entry: String
+        var id: String { action.rawValue + "/" + entry }
     }
 
     var body: some View {
@@ -33,7 +41,9 @@ struct RoutingView: View {
                     }
                 }
                 ForEach([RouteAction.direct, .proxy, .block]) { action in
-                    RuleSection(action: action, onAdd: { adding = action }, onPick: { picking = PickedRule(entry: $0) })
+                    RuleSection(action: action, onAdd: { adding = action },
+                                onEdit: { editing = EditedRule(action: action, entry: $0) },
+                                onPick: { picking = PickedRule(entry: $0) })
                 }
             }
         }
@@ -46,6 +56,9 @@ struct RoutingView: View {
         }
         .sheet(item: $picking) { picked in
             RouteServerSheet(entry: picked.entry).environmentObject(model)
+        }
+        .sheet(item: $editing) { edited in
+            EditRuleSheet(action: edited.action, entry: edited.entry).environmentObject(model)
         }
     }
 }
@@ -72,6 +85,8 @@ private struct RuleSection: View {
     @EnvironmentObject private var model: AppModel
     var action: RouteAction
     var onAdd: () -> Void
+    /** A tap on an entry, or «Изменить» of its menu: it is opened for editing. */
+    var onEdit: (String) -> Void
     /** «Через VPN»: the button of an address, its server is to be chosen. */
     var onPick: (String) -> Void
     @State private var showAll = false
@@ -83,10 +98,14 @@ private struct RuleSection: View {
      */
     private var picksServer: Bool { action == .proxy && Store.groupId != nil && model.subscription != nil }
 
-    /** The button of an address: the server it goes through. */
+    /**
+     * The button of an address: the server it goes through. A long name is cut here, not by a width of the
+     * button: a button of a set width is that wide for «Текущий» too.
+     */
     private func serverLabel(_ entry: String) -> String {
         guard let key = model.routing.server(for: entry) else { return "Текущий" }
-        return model.subscription?.selectable.first { $0.key == key }?.displayName ?? "Не найден"
+        guard let name = model.subscription?.selectable.first(where: { $0.key == key })?.displayName else { return "Не найден" }
+        return name.count > 22 ? name.prefix(21).trimmingCharacters(in: .whitespaces) + "…" : name
     }
 
     var body: some View {
@@ -97,19 +116,40 @@ private struct RuleSection: View {
                 Text("Пока пусто").foregroundColor(.secondary)
             }
             ForEach(visible, id: \.self) { entry in
+                // A tap opens the entry for editing (a typo is fixed without typing it again); holding it
+                // shows the menu, a swipe to the left deletes it.
                 HStack {
-                    Text(Core.routeDisplay(entry))
-                    Spacer()
-                    if let kind = kindLabel(entry) {
-                        Text(kind).font(.caption).foregroundColor(.secondary)
+                    Button {
+                        onEdit(entry)
+                    } label: {
+                        HStack {
+                            Text(Core.routeDisplay(entry)).foregroundColor(.primary)
+                            Spacer()
+                            if let kind = kindLabel(entry) {
+                                Text(kind).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     if picksServer {
                         Button {
                             onPick(entry)
                         } label: {
-                            Text(serverLabel(entry)).font(.caption).lineLimit(1).frame(maxWidth: 150)
+                            Text(serverLabel(entry)).font(.caption).lineLimit(1)
                         }
                         .buttonStyle(.bordered)
+                    }
+                }
+                .contextMenu {
+                    Button { onEdit(entry) } label: { Label("Изменить", systemImage: "pencil") }
+                    if picksServer {
+                        Button { onPick(entry) } label: { Label("Через какой сервер", systemImage: "server.rack") }
+                    }
+                    Button(role: .destructive) {
+                        model.removeRoutingRule(entry, from: action)
+                    } label: {
+                        Label("Удалить", systemImage: "trash")
                     }
                 }
             }
@@ -218,6 +258,65 @@ private struct RouteServerSheet: View {
     private func pick(_ key: String?) {
         model.setRoutingServer(key, for: entry)
         dismiss()
+    }
+}
+
+/** An entry opened for editing: fixed and saved in its place, or deleted. */
+private struct EditRuleSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    var action: RouteAction
+    var entry: String
+    @State private var text: String
+    @State private var invalid: [String] = []
+
+    init(action: RouteAction, entry: String) {
+        self.action = action
+        self.entry = entry
+        _text = State(initialValue: Core.routeEditable(entry))
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Сайт или IP-адрес"),
+                        footer: Text("youtube.com, .ru, 1.2.3.4, 10.0.0.0/8. Сайт включает все поддомены. keyword:yandex — все адреса со словом yandex.")) {
+                    TextField("youtube.com", text: $text)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                }
+                if !invalid.isEmpty {
+                    Section {
+                        Text("Не распознано: \(invalid.joined(separator: ", "))").foregroundColor(.red)
+                    }
+                }
+                Section {
+                    Button("Удалить запись", role: .destructive) {
+                        model.removeRoutingRule(entry, from: action)
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("Изменить запись")
+            .navigationBarTitleDisplayMode(.inline)
+            .barItem(.cancellationAction) { Button("Отмена") { dismiss() } }
+            .barItem(.confirmationAction) {
+                Button("Сохранить") { save() }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .navigationViewStyle(.stack)
+        .sheetGlass()
+    }
+
+    private func save() {
+        let (valid, rejected) = Core.parseRouteList(text)
+        if !rejected.isEmpty {
+            invalid = rejected
+        } else if !valid.isEmpty {
+            model.replaceRoutingRule(entry, with: valid, in: action)
+            dismiss()
+        }
     }
 }
 
