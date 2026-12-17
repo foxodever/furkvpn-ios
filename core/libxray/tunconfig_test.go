@@ -129,6 +129,180 @@ func TestUserRulesGoBeforeServerRulesAndUseTheBalancer(t *testing.T) {
 	}
 }
 
+// The rules that leave QUIC without an answer.
+func heldRules(rules []map[string]any) []map[string]any {
+	var held []map[string]any
+	for _, rule := range rules {
+		if rule["outboundTag"] == quicSinkTag {
+			held = append(held, rule)
+		}
+	}
+	return held
+}
+
+func TestQuicOfASiteIsHeldWhenItsOwnServerRefusesIt(t *testing.T) {
+	server := func(outbounds string, routing string) string {
+		if routing == "" {
+			routing = "{}"
+		}
+		return `{"outbounds":[` + outbounds + `,{"tag":"direct","protocol":"freedom"}],"routing":` + routing + `}`
+	}
+	vless := func(tag, flow string) string {
+		if flow != "" {
+			flow = `,"flow":"` + flow + `"`
+		}
+		return `{"tag":"` + tag + `","protocol":"vless","settings":{"vnext":[{"address":"pl.example","port":443,
+		  "users":[{"id":"5783a3e7-e373-51cd-8642-c83782b807c5","encryption":"none"` + flow + `}]}]},
+		  "streamSettings":{"network":"tcp","security":"tls"}}`
+	}
+	const hysteria = `{"tag":"proxy","protocol":"hysteria","settings":{"address":"pl.example","port":443,"version":2},
+	  "streamSettings":{"network":"hysteria","hysteriaSettings":{"version":2,"auth":"secret"},"security":"tls","tlsSettings":{"serverName":"pl.example","alpn":["h3"]}}}`
+	const balanced = `{"rules":[{"type":"field","network":"tcp,udp","balancerTag":"Home_Balancer"}],
+	  "balancers":[{"tag":"Home_Balancer","selector":["proxy"],"fallbackTag":"spare"}]}`
+	build := func(own string, valid bool, more map[string]any) map[string]any {
+		t.Helper()
+		options := map[string]any{
+			"routing": map[string]any{
+				"lanDirect": false, "proxy": []string{"domain:ipiz.net", "9.9.9.9", "domain:plain.com"},
+				"proxyServers": map[string]string{"domain:ipiz.net": "pl#1", "9.9.9.9": "pl#1"},
+				"block":        []string{"domain:ads.example"},
+			},
+			"routeServers": map[string]string{"pl#1": own},
+		}
+		for k, v := range more {
+			options[k] = v
+		}
+		optionsJSON, _ := json.Marshal(options)
+		built, err := BuildTunnelConfig(homeConfig, string(optionsJSON))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The servers written in full are ones the core takes; the short ones are only looked at here.
+		if valid {
+			if err := ValidateConfig(built); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return mustParse(t, built)
+	}
+	rules := func(own string, valid bool) []map[string]any {
+		t.Helper()
+		return rulesOf(build(own, valid, nil))
+	}
+	held := func(own string) int {
+		t.Helper()
+		return len(heldRules(rules(own, false)))
+	}
+	expect := func(what string, got, want int) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s: %d rules hold QUIC, want %d", what, got, want)
+		}
+	}
+
+	// VLESS with Vision ends UDP to port 443 as soon as it gets it: the site's QUIC is held before its rule.
+	vision := rules(server(vless("proxy", "xtls-rprx-vision"), ""), true)
+	sinks := heldRules(vision)
+	if len(sinks) != 1 || asString(sinks[0]["domain"]) != `["domain:ipiz.net"]` || sinks[0]["network"] != "udp" || sinks[0]["port"] != "443" {
+		t.Fatalf("held = %v", sinks)
+	}
+	plain := 0
+	for i, rule := range vision {
+		if rule["outboundTag"] == quicSinkTag {
+			next := vision[i+1]
+			if next["outboundTag"] != "xroute1-proxy" || asString(next["domain"]) != `["domain:ipiz.net"]` {
+				t.Errorf("after the held QUIC: %v", next)
+			}
+			if after := vision[i+2]; after["outboundTag"] != "xroute1-proxy" || asString(after["ip"]) != `["9.9.9.9"]` {
+				t.Errorf("the address of the same server: %v", after)
+			}
+		}
+		// The address with the connected server: as before, its packets have nowhere else to go.
+		if strings.Contains(asString(rule["domain"]), "plain.com") {
+			plain++
+		}
+	}
+	if plain != 1 {
+		t.Errorf("%d rules for the address of the connected server", plain)
+	}
+
+	// Held by a DNS outbound that answers nothing and asks nobody, for half a minute after the last packet.
+	cfg := build(server(vless("proxy", "xtls-rprx-vision"), ""), true, nil)
+	sink := outboundByTag(t, cfg, quicSinkTag)
+	settings := asMap(sink["settings"])
+	if sink["protocol"] != "dns" || asString(settings["rules"]) != `[{"action":"drop"}]` {
+		t.Errorf("sink = %v", sink)
+	}
+	level := asMap(asMap(asMap(cfg["policy"])["levels"])[stringOf(settings["userLevel"])])
+	if stringOf(level["connIdle"]) != "30" {
+		t.Errorf("the sink's level = %v of %v", level, cfg["policy"])
+	}
+	// The phone's DNS still goes to the DNS outbound, not here.
+	if first := rulesOf(cfg)[0]; first["port"] != "53" || first["outboundTag"] != "dns-out" {
+		t.Errorf("the DNS rule = %v", first)
+	}
+	// The core takes it bound to the phone's interface and in compatibility mode too; the QUIC stays held there.
+	for _, more := range []map[string]any{{"interface": "en0"}, {"noDirect": true}} {
+		if held := heldRules(rulesOf(build(server(vless("proxy", "xtls-rprx-vision"), ""), true, more))); len(held) != 1 {
+			t.Errorf("%v: held = %v", more, held)
+		}
+	}
+	// The panel's own policy levels stay.
+	withLevels := strings.Replace(homeConfig, `"routing": {`, `"policy": {"levels": {"0": {"connIdle": 120}}}, "routing": {`, 1)
+	leveled, err := BuildTunnelConfig(withLevels, `{"routing":{"proxy":["domain:ipiz.net"],"proxyServers":{"domain:ipiz.net":"pl#1"}},"routeServers":{"pl#1":`+
+		asString(server(vless("proxy", "xtls-rprx-vision"), ""))+`}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	levels := asMap(asMap(mustParse(t, leveled)["policy"])["levels"])
+	if stringOf(asMap(levels["0"])["connIdle"]) != "120" || levels["443"] == nil {
+		t.Errorf("levels = %v", levels)
+	}
+	// Nothing of this without a reason for it: a blocked site is held by "blackhole" itself, and with the
+	// connected server a site's repeats have nowhere else to go.
+	bare, err := BuildTunnelConfig(homeConfig, `{"routing":{"proxy":["domain:a.com"],"direct":["domain:b.com"],"block":["domain:ads.example","1.2.3.4"]}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(bare, quicSinkTag) || asMap(mustParse(t, bare)["policy"])["levels"] != nil {
+		t.Errorf("a sink nobody needs: %s", bare)
+	}
+
+	// The same in the newer, flat way to write a VLESS server.
+	expect("flat vless", held(server(`{"tag":"proxy","protocol":"vless","settings":{"address":"pl.example","port":443,"flow":"xtls-rprx-vision"}}`, "")), 1)
+	// Servers that carry QUIC get it.
+	expect("hysteria", len(heldRules(rules(server(hysteria, ""), true))), 0)
+	expect("vless without a flow", len(heldRules(rules(server(vless("proxy", ""), ""), true))), 0)
+	expect("vision that lets UDP 443 by", len(heldRules(rules(server(vless("proxy", "xtls-rprx-vision-udp443"), ""), true))), 0)
+	// Mux ends it too, unless it is told to let it by.
+	expect("mux", held(server(`{"tag":"proxy","protocol":"vmess","mux":{"enabled":true}}`, "")), 1)
+	expect("mux that skips", held(server(`{"tag":"proxy","protocol":"vmess","mux":{"enabled":true,"xudpProxyUDP443":"skip"}}`, "")), 0)
+	expect("mux off", held(server(`{"tag":"proxy","protocol":"vmess","mux":{"enabled":false}}`, "")), 0)
+	// An HTTP proxy takes no UDP at all.
+	expect("http", held(server(`{"tag":"proxy","protocol":"http"}`, "")), 1)
+
+	// A balancer: one server of its choice that refuses is enough, its fallback as well; others' servers don't count.
+	expect("a balancer's server", held(server(hysteria+","+vless("proxy-2", "xtls-rprx-vision"), balanced)), 1)
+	expect("a balancer's fallback", held(server(hysteria+","+vless("spare", "xtls-rprx-vision"), balanced)), 1)
+	expect("not the balancer's", held(server(hysteria+","+vless("other", "xtls-rprx-vision"), balanced)), 0)
+	auto := rules(server(hysteria+","+vless("proxy-2", "xtls-rprx-vision"), balanced), true)
+	found := false
+	for _, rule := range auto {
+		if strings.Contains(asString(rule["domain"]), "ipiz.net") && rule["balancerTag"] != nil {
+			found = rule["balancerTag"] == "xroute1-Home_Balancer"
+		}
+	}
+	if !found {
+		t.Errorf("the auto-select's rule: %v", auto)
+	}
+	// The connected server's own Vision doesn't make the site's server refuse.
+	connected := strings.Replace(homeConfig, `"encryption": "none"`, `"encryption": "none", "flow": "xtls-rprx-vision"`, -1)
+	options := `{"routing":{"proxy":["domain:ipiz.net"],"proxyServers":{"domain:ipiz.net":"pl#1"}},"routeServers":{"pl#1":` + asString(server(hysteria, "")) + `}}`
+	if strings.Contains(asString(buildTunnel(t, connected, options)), quicSinkTag) {
+		t.Error("QUIC held for a server that carries it, because the connected one doesn't")
+	}
+}
+
 func TestFallbackIsTheServerThatWasBestAMomentAgo(t *testing.T) {
 	auto := `
 	{"outbounds":[{"tag":"proxy","protocol":"vless"},{"tag":"proxy-2","protocol":"vless"},{"tag":"direct","protocol":"freedom"}],
