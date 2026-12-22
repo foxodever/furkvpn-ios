@@ -941,6 +941,50 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    private let memoryQueue = DispatchQueue(label: "com.furkvpn.tunnel.memory", qos: .utility)
+    /** Until when [watchMemory] samples; nil while it doesn't. Touched on memoryQueue only. */
+    private var memoryWatchedUntil: DispatchTime?
+
+    /**
+     * The app asks for the bridge before its pings, and every connection of a ping through the bridge is one
+     * of this process, which iOS ends at about 50 MB: for half a minute from the last asking, the memory this
+     * process holds is sampled, and what it was before and at the most goes to the log («Диагностика VPN»).
+     */
+    private func watchMemory() {
+        memoryQueue.async {
+            let watching = self.memoryWatchedUntil != nil
+            self.memoryWatchedUntil = .now() + 30
+            guard !watching, let before = Self.memoryFootprint() else {
+                if !watching { self.memoryWatchedUntil = nil }
+                return
+            }
+            self.sampleMemory(before: before, most: before)
+        }
+    }
+
+    private func sampleMemory(before: UInt64, most: UInt64) {
+        let most = max(most, Self.memoryFootprint() ?? 0)
+        if let until = memoryWatchedUntil, DispatchTime.now() < until {
+            memoryQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.sampleMemory(before: before, most: most) }
+            return
+        }
+        memoryWatchedUntil = nil
+        let mb = { (bytes: UInt64) in String(format: "%.1f", Double(bytes) / 1_048_576) }
+        LibxrayDebugNote("pings through the bridge: memory \(mb(before)) MB before, \(mb(most)) MB at the most")
+    }
+
+    /** What iOS counts against the extension's limit (phys_footprint), in bytes. */
+    private static func memoryFootprint() -> UInt64? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : nil
+    }
+
     /** App messages that reached this process (the report tells "not delivered" from "not answered"). */
     private var messagesReceived = 0
 
@@ -982,7 +1026,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             queue.async { completionHandler?(try? JSONEncoder().encode(self.subscription.addresses)) }
         case .bridge:
             // Nil without one: the app binds its pings to the phone's interface, as before.
-            queue.async { completionHandler?(self.bridge.flatMap { try? JSONEncoder().encode($0) }) }
+            queue.async {
+                if self.bridge != nil { self.watchMemory() }
+                completionHandler?(self.bridge.flatMap { try? JSONEncoder().encode($0) })
+            }
         case .whitelist:
             whitelistQueue.async {
                 let check = self.checkWhitelistNow()

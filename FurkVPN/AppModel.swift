@@ -10,30 +10,6 @@ enum Ping: Equatable {
     case failed
 }
 
-/** At most [limit] tasks at once; waiters go in order. */
-actor AsyncLimiter {
-    private var available: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    init(_ limit: Int) { available = limit }
-
-    func acquire() async {
-        if available > 0 {
-            available -= 1
-            return
-        }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    func release() {
-        if waiters.isEmpty {
-            available += 1
-        } else {
-            waiters.removeFirst().resume()
-        }
-    }
-}
-
 /** The consent to the processing of data (ConsentView.swift). */
 enum Consent: Equatable {
     /** Not asked yet, or a new version of the text: the card is over the screen. */
@@ -803,8 +779,16 @@ final class AppModel: ObservableObject {
 
     private var pingTask: Task<Void, Never>?
     private var pingRun = 0
-    /** Shared by restarted runs: a cancelled run's measurements keep their slot until they finish. */
-    private let pingLimit = AsyncLimiter(6)
+    /** Shared by restarted runs: a cancelled run's measurements keep their place until they finish. */
+    private let pingSlots = PingSlots()
+    /**
+     * Places to wait in [pingSlots]: 10, as on Android. Fewer through the tunnel's ping bridge: there every
+     * connection of a ping is one more of the extension, which iOS ends at about 50 MB. A stand-in for it on
+     * Linux (the bridge alone in a process, servers of three routes that never answer) held 1.5–3 MB more
+     * with 6 pings at once, 3.5–7 with 10 and 5.5–9.5 with 16; on a phone it has not been measured (the
+     * extension notes its memory during such pings, see watchMemory there). 4 until it is: 10 at once.
+     */
+    private var pingWaits: Int { vpn.isActive && pingBridge != nil ? 4 : 10 }
     /** Servers whose ping is being measured right now. Queued ones aren't here. */
     private var measuring = Set<String>()
 
@@ -831,12 +815,12 @@ final class AppModel: ObservableObject {
             await withTaskGroup(of: Void.self) { group in
                 for entry in servers {
                     group.addTask { @MainActor in
-                        await self.pingLimit.acquire()
-                        // Already pinged by a long press, or still being measured (it will report).
-                        if !Task.isCancelled, self.pings[entry.key] == .testing, !self.measuring.contains(entry.key) {
-                            await self.measure(entry)
+                        await self.pingSlots.run(waits: self.pingWaits) {
+                            // Already pinged by a long press, or still being measured (it will report).
+                            if !Task.isCancelled, self.pings[entry.key] == .testing, !self.measuring.contains(entry.key) {
+                                await self.measure(entry)
+                            }
                         }
-                        await self.pingLimit.release()
                     }
                 }
             }
