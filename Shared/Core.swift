@@ -171,6 +171,30 @@ enum Core {
         return (a.addresses, a.exclude)
     }
 
+    /**
+     * What a start of the tunnel looks up, at once: pinTunnelServers for [raw] and resolveServers for [hosts].
+     * A name of [hosts] that answers later than the connected server's (and 300 ms) doesn't hold the start up
+     * when [remembered] — the `remembered` of the last answer, "" at first — has an address of it not older
+     * than a day. [note] says how it went, for the log.
+     */
+    static func prepareTunnel(_ raw: String, hosts: [String], remembered: String)
+        -> (pinned: (config: String, exclude: [String]), subscription: (addresses: [String: String], exclude: [String]),
+            remembered: String, note: String) {
+        struct Answer: Decodable {
+            var config: String
+            var exclude: [String]
+            var addresses: [String: String]
+            var subscriptionExclude: [String]
+            var remembered: String
+            var note: String
+        }
+        let text = LibxrayPrepareTunnel(raw, hosts.joined(separator: ","), remembered)
+        guard let a = try? JSONDecoder().decode(Answer.self, from: Data(text.utf8)) else {
+            return ((raw, []), ([:], []), remembered, "no answer")
+        }
+        return ((a.config, a.exclude), (a.addresses, a.subscriptionExclude), a.remembered, a.note)
+    }
+
     /** Pings connect to these addresses ({name: address}, from the extension) instead of looking the names up; [:] forgets them. */
     static func setServerAddresses(_ addresses: [String: String]) {
         let json = (try? JSONEncoder().encode(addresses)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"

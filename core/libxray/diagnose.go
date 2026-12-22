@@ -155,24 +155,51 @@ func ProbeNetwork(ifaces string) string {
 // ProbeNetworkVia is ProbeNetwork with another name server (an IP address): one that the tunnel
 // keeps out of its routes would answer even where nothing else gets out.
 func ProbeNetworkVia(server string, ifaces string) string {
-	probe := func(bind string) string { return ProbeDNS(net.JoinHostPort(server, "53"), bind) }
-	result := map[string]string{}
-	var resultMu sync.Mutex
-	var wg sync.WaitGroup
-	for _, name := range append([]string{""}, splitNames(ifaces)...) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			answer := probe(name)
-			if name == "" {
-				name = "unbound"
-			}
-			resultMu.Lock()
-			result[name] = answer
-			resultMu.Unlock()
-		}()
+	return probeNetwork(server, ifaces, false)
+}
+
+// ProbeNetworkQuick is ProbeNetworkVia for the start of the tunnel, which has only two things to learn:
+// whether an unbound query gets out, and the first of ifaces that does. Once the unbound one and the first
+// interface's have both answered, the rest can't change either, and it doesn't wait for them — mobile data
+// asked from under Wi-Fi has its radio to wake first, most of a second. Those read "не ждали".
+func ProbeNetworkQuick(server string, ifaces string) string {
+	return probeNetwork(server, ifaces, true)
+}
+
+// probeDNS is ProbeDNS; tests replace it.
+var probeDNS = ProbeDNS
+
+func probeNetwork(server string, ifaces string, quick bool) string {
+	names := append([]string{""}, splitNames(ifaces)...)
+	type reply struct {
+		n      int
+		answer string
 	}
-	wg.Wait()
+	replies := make(chan reply, len(names))
+	probe := probeDNS
+	for n, name := range names {
+		go func() { replies <- reply{n, probe(net.JoinHostPort(server, "53"), name)} }()
+	}
+	answers := make([]string, len(names))
+	got := make([]bool, len(names))
+	for range names {
+		r := <-replies
+		answers[r.n], got[r.n] = r.answer, true
+		if quick && len(names) > 1 && got[0] && got[1] && strings.HasPrefix(answers[0], "ok") && strings.HasPrefix(answers[1], "ok") {
+			break
+		}
+	}
+	result := map[string]string{}
+	for n, name := range names {
+		if name == "" {
+			name = "unbound"
+		}
+		if got[n] {
+			result[name] = answers[n]
+		} else {
+			result[name] = "не ждали"
+		}
+	}
 	b, _ := json.Marshal(result)
 	return string(b)
 }

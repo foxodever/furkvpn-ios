@@ -196,6 +196,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private static let errorDomain = "com.furkvpn.tunnel"
 
+    /** The addresses of the subscription's names as the last start looked them up (Core.prepareTunnel), in this extension's own settings. */
+    private static let rememberedKey = "rememberedAddresses"
+
+    /** How long each step of a start took, for the log: "1240 ms (network 12, lookups 310, …)". */
+    private final class StartClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private let began = DispatchTime.now()
+        private var last = DispatchTime.now()
+        private var steps: [String] = []
+
+        private static func ms(_ from: DispatchTime, _ to: DispatchTime) -> Int {
+            Int((to.uptimeNanoseconds - from.uptimeNanoseconds) / 1_000_000)
+        }
+
+        func step(_ name: String) {
+            let now = DispatchTime.now()
+            lock.lock()
+            steps.append("\(name) \(Self.ms(last, now))")
+            last = now
+            lock.unlock()
+        }
+
+        var summary: String {
+            lock.lock()
+            defer { lock.unlock() }
+            return "\(Self.ms(began, last)) ms (\(steps.joined(separator: ", ")))"
+        }
+    }
+
     /** An NSError with the message, so the app gets it through fetchLastDisconnectError. */
     private static func failure(_ message: String) -> NSError {
         NSError(domain: errorDomain, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -236,6 +265,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         self.payload = payload
+        let clock = StartClock()
         if (protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true {
             let port = Int(LibxrayFreeLocalPort())
             bridge = port > 0 ? PingBridge(port: port, user: "furk", pass: UUID().uuidString) : nil
@@ -249,16 +279,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         LibxrayDebugNote("network: \(network.isEmpty ? "none" : network)")
         LibxrayDebugNote("start: \(payload.serverName), options \(options?[TunnelPayload.key] != nil ? "from the app" : "none")")
+        if let app = options?[TunnelPayload.appTook] as? String { LibxrayDebugNote("the app before the start: \(app)") }
+        clock.step("network")
         // Debug mode: does this process reach the network at all, before there is a tunnel to go into?
         if payload.debugMode == true {
             probeBefore = LibxrayProbeNetworkVia(probeServer, queue.sync { physicalInterfaces }.joined(separator: ","))
         }
         routesLanDirect = Self.lanDirect(payload.routing)
-        // While this process still reaches the network: the servers' addresses, to leave them out of the routes.
-        pinnedOwn = Core.pinTunnelServers(payload.config)
+        // While this process still reaches the network: the servers' addresses, to leave them out of the routes —
+        // and at the same time the other servers' for the app's pings and those of the white list check's sites
+        // for the checks. Those don't hold the start up when the last one remembered them.
+        let lookups = Core.prepareTunnel(payload.config, hosts: (payload.servers ?? []) + (payload.probes ?? []),
+                                         remembered: UserDefaults.standard.string(forKey: Self.rememberedKey) ?? "")
+        pinnedOwn = lookups.pinned
         pinned = pinnedOwn
-        // The other servers for the app's pings, and the white list check's sites for the checks.
-        subscription = Core.resolveServers((payload.servers ?? []) + (payload.probes ?? []))
+        subscription = lookups.subscription
+        UserDefaults.standard.set(lookups.remembered, forKey: Self.rememberedKey)
+        LibxrayDebugNote("lookups: \(lookups.note)")
         // What the tunnel borrows from the rest of the subscription: the servers of «Через VPN» and, when
         // the server is to go through a bypass from the start, the bypass.
         queue.sync {
@@ -267,9 +304,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.pinCurrent()
         }
         LibxrayDebugNote("servers pinned, \(pinned.exclude.count) addresses out of the tunnel, \(subscription.exclude.count) of the subscription")
+        clock.step("lookups")
         let settings = tunnelSettings()
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
+            clock.step("settings")
             if let error {
                 LibxrayDebugNote("network settings failed: \(error.localizedDescription)")
                 Store.setTunnelError(error.localizedDescription)
@@ -281,11 +320,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard let fd = Self.findTunnelDescriptor() else { throw Self.failure("Не найден дескриптор туннеля") }
                     self.tunFd = fd
                     LibxrayDebugNote("tunnel fd \(fd) \(Self.interfaceName(fd) ?? "?")")
-                    self.probeNetwork()
+                    // Debug mode waits for every interface's answer: its report shows them all.
+                    self.probeNetwork(quick: payload.debugMode != true)
+                    clock.step("probe")
                     if payload.debugMode == true { self.otherWays = self.probeOtherWays() }
                     try self.startCore()
+                    clock.step("core")
                     self.startWatchers()
-                    LibxrayDebugNote("started")
+                    LibxrayDebugNote("started in \(clock.summary)")
                     self.scheduleSelfTest()
                     completionHandler(nil)
                     // The widgets: on, and with which server (the app may not be running to tell them).
@@ -594,8 +636,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
      * still gets out (mobile data while on Wi-Fi) would spend mobile data and fail on one network only.
      * Must run on [queue].
      */
-    private func probeNetwork() {
-        probeResult = LibxrayProbeNetworkVia(probeServer, physicalInterfaces.joined(separator: ","))
+    private func probeNetwork(quick: Bool = false) {
+        let interfaces = physicalInterfaces.joined(separator: ",")
+        // [quick], at the start: once the unbound query and the first interface's have answered, the answer of
+        // another interface changes nothing below, and mobile data asked from under Wi-Fi takes its time.
+        probeResult = quick ? LibxrayProbeNetworkQuick(probeServer, interfaces) : LibxrayProbeNetworkVia(probeServer, interfaces)
         LibxrayDebugNote("network probe \(probeResult)")
         let result = (try? JSONDecoder().decode([String: String].self, from: Data(probeResult.utf8))) ?? [:]
         compat = result["unbound"]?.hasPrefix("ok") != true && !pinned.exclude.isEmpty

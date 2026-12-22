@@ -40,6 +40,18 @@ struct HomeView: View {
                     Image("Logo").resizable().scaledToFit().frame(height: 26).foregroundColor(.primary)
                 }
             }
+            .barItem(.navigationBarLeading) {
+                // What pulling the screen down does: not everyone finds that.
+                Button { model.refreshSubscription(showMessage: true) } label: {
+                    if model.refreshing {
+                        ProgressView()
+                    } else {
+                        Label("Обновить подписку", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(model.refreshing)
+                .accessibilityLabel("Обновить подписку")
+            }
             .barItem(.navigationBarTrailing) {
                 // Title and icon: on the iPhone Duo the bar may stand vertically at the side.
                 Button { model.settingsOpen = true } label: { Label("Настройки", systemImage: "gearshape") }

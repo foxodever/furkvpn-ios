@@ -76,6 +76,8 @@ struct TunnelPayload: Codable {
     var killSwitch: Bool?
 
     static let key = "payload"
+    /** With a start from the app: how long the app took to get to it, for the extension's log. */
+    static let appTook = "appTook"
 
     /**
      * The selected server, from the files of this process (or the shared ones). [debug] only for the start
@@ -90,7 +92,12 @@ struct TunnelPayload: Codable {
                              killSwitch: Store.killSwitch ? true : nil)
     }
 
-    func encoded() -> Data { (try? JSONEncoder().encode(self)) ?? Data() }
+    func encoded() -> Data {
+        let encoder = JSONEncoder()
+        // The same payload, the same bytes: the app compares them with what the VPN profile holds.
+        encoder.outputFormatting = .sortedKeys
+        return (try? encoder.encode(self)) ?? Data()
+    }
 
     static func decode(_ data: Data?) -> TunnelPayload? {
         data.flatMap { try? JSONDecoder().decode(TunnelPayload.self, from: $0) }

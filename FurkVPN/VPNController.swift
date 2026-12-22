@@ -130,8 +130,10 @@ final class VPNController: ObservableObject {
     private var userStopped = false
     /** A reload the extension didn't get: connect again once the tunnel is down. */
     private var connectWhenStopped = false
-    /** A connect is saving the profile (iOS may be asking to allow it): a second press waits for it. */
+    /** A connect is on its way to the start — the profile read or saved (iOS may be asking to allow it): a second press waits for it. */
     private var starting = false
+    /** «Отключиться» pressed while it was: that connect starts nothing. */
+    private var cancelled = false
     private var loadTask: Task<Void, Never>?
 
     init() {
@@ -186,6 +188,8 @@ final class VPNController: ObservableObject {
 
     /** Off and on again (the next start saves the profile with the current settings). */
     private func reconnect() {
+        // Nothing to turn off yet: a connect on its way to the start.
+        guard !starting else { return }
         connectWhenStopped = true
         stop()
     }
@@ -199,6 +203,9 @@ final class VPNController: ObservableObject {
 
     private func update(_ connection: NEVPNConnection) {
         guard connection === manager?.connection else { return }
+        // A connect on its way to the start shows "connecting" already, and iOS has not heard of it: its "off"
+        // (which reading or saving the profile brings again) is not the end of a connection.
+        if starting, connection.status != .connected, connection.status != .connecting, connection.status != .reasserting { return }
         let previous = state
         switch connection.status {
         case .connected: state = .connected(since: connection.connectedDate ?? Date())
@@ -259,28 +266,55 @@ final class VPNController: ObservableObject {
         manager.isOnDemandEnabled = on
     }
 
-    /** Creates the VPN profile on first use: iOS asks the user to allow it. */
-    private func preparedManager(_ payload: TunnelPayload?) async throws -> NETunnelProviderManager {
+    /**
+     * The VPN profile as this connection needs it, and whether it had to be saved. Creates it on first use:
+     * iOS asks the user to allow it. A save is most of a second and most connections change nothing in the
+     * profile, so it is read first — what iOS has is what counts: another VPN app may have been turned on, a
+     * shortcut may have changed auto-reconnect — and saved only when something differs, or with [force].
+     */
+    private func preparedManager(_ payload: TunnelPayload?, force: Bool = false) async throws -> (manager: NETunnelProviderManager, saved: Bool) {
+        let onDemand = Store.autoReconnect && payload?.debugMode != true
+        // For starts without the app (Shortcuts, the VPN switch in Settings) when there is no shared App Group;
+        // they never run the self-test of debug mode.
+        var stored = payload
+        stored?.debugMode = nil
+        let storedData = stored?.encoded()
+        if !force, let manager, await profileStands(manager, payload: storedData, onDemand: onDemand) {
+            return (manager, false)
+        }
         let manager = self.manager ?? NETunnelProviderManager()
         let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = TunnelExtension.id
-        // For starts without the app (Shortcuts, the VPN switch in Settings) when there is no shared App Group;
-        // they never run the self-test of debug mode.
-        if var payload {
-            payload.debugMode = nil
-            proto.providerConfiguration = [TunnelPayload.key: payload.encoded()]
-        }
+        if let storedData { proto.providerConfiguration = [TunnelPayload.key: storedData] }
         proto.serverAddress = "FurkVPN"
         AllNetworks.apply(proto)
         manager.protocolConfiguration = proto
         manager.localizedDescription = "FurkVPN"
         manager.isEnabled = true
-        Self.applyOnDemand(manager, on: Store.autoReconnect && payload?.debugMode != true)
+        Self.applyOnDemand(manager, on: onDemand)
         try await manager.saveToPreferences()
         // A freshly saved profile has to be loaded again before it can start.
         try await manager.loadFromPreferences()
         self.manager = manager
-        return manager
+        return (manager, true)
+    }
+
+    /** What iOS has of the profile now says all that a connection would save into it. */
+    private func profileStands(_ manager: NETunnelProviderManager, payload: Data?, onDemand: Bool) async -> Bool {
+        do {
+            try await manager.loadFromPreferences()
+        } catch {
+            return false
+        }
+        guard manager.isEnabled, manager.isOnDemandEnabled == onDemand, !onDemand || manager.onDemandRules?.isEmpty == false,
+              manager.localizedDescription == "FurkVPN",
+              let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+              proto.providerBundleIdentifier == TunnelExtension.id, proto.serverAddress == "FurkVPN",
+              !AllNetworks.outdated(proto) else { return false }
+        // The payload in the profile is for a build without shared files: with them the extension reads the
+        // files, and the profile's copy is not what it starts with.
+        if Store.groupId != nil { return true }
+        return (proto.providerConfiguration?[TunnelPayload.key] as? Data) == payload
     }
 
     func connect() async {
@@ -289,20 +323,44 @@ final class VPNController: ObservableObject {
         starting = true
         defer { starting = false }
         userStopped = false
+        cancelled = false
+        // The press shows at once: getting to the start takes a moment, and a screen that still said "off"
+        // looked as if the press had not been taken.
+        state = .connecting
+        let began = Date()
+        // Pressed right after the launch: the profile is still being read, and without it this would make another.
+        await loaded()
+        if let connection = manager?.connection,
+           connection.status == .connected || connection.status == .connecting || connection.status == .reasserting {
+            // On already (on demand, a shortcut) and the screen didn't know: it shows what iOS says, nothing to start.
+            update(connection)
+            return
+        }
         do {
             // Never in the App Store's copy: a TestFlight build's switch may still be on after the update.
             let payload = TunnelPayload.fromStore(debug: Store.debugMode && !Platform.fromAppStore)
             // Debug mode is for this one connection: its self-test ends it anyway.
             Store.debugMode = false
-            let manager = try await preparedManager(payload)
+            let prepared = try await preparedManager(payload)
+            guard !cancelled else {
+                state = .idle
+                return
+            }
             startedAt = Date()
             lastError = nil
             Store.setTunnelError(nil)
-            state = .connecting
             // The server's config goes with the start: the extension needs no shared files.
             var options: [String: NSObject] = [:]
             if let payload { options[TunnelPayload.key] = payload.encoded() as NSData }
-            try manager.connection.startVPNTunnel(options: options)
+            let took = Int(Date().timeIntervalSince(began) * 1000)
+            options[TunnelPayload.appTook] = "\(took) ms, the profile \(prepared.saved ? "saved" : "as it was")" as NSString
+            do {
+                try prepared.manager.connection.startVPNTunnel(options: options)
+            } catch {
+                // The profile was taken as it was, and iOS doesn't start it: saved anew, once.
+                guard !prepared.saved else { throw error }
+                try await preparedManager(payload, force: true).manager.connection.startVPNTunnel(options: options)
+            }
         } catch {
             state = .idle
             let nsError = error as NSError
@@ -320,6 +378,12 @@ final class VPNController: ObservableObject {
      */
     func disconnect() {
         connectWhenStopped = false
+        // A connect still on its way to the start goes no further: there is no tunnel to stop yet.
+        if starting {
+            cancelled = true
+            state = .idle
+            return
+        }
         stop()
     }
 

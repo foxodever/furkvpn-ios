@@ -195,15 +195,8 @@ const (
 // the phone's own DNS. The app is excluded from its VPN, so neither goes through a server. An IPv4
 // address is preferred. An address given by SetServerAddresses comes before all of that.
 func lookupServer(cfg map[string]any, domain string) (net.IP, error) {
-	lookupMu.Lock()
-	given := serverAddresses[domain]
-	hit, ok := lookupCache[domain]
-	lookupMu.Unlock()
-	if given != nil {
-		return given, nil
-	}
-	if ok && time.Now().Before(hit.until) {
-		return hit.ip, nil
+	if ip, ok := knownLookup(domain); ok {
+		return ip, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 	defer cancel()
@@ -221,29 +214,53 @@ func lookupServer(cfg map[string]any, domain string) (net.IP, error) {
 	if len(addrs) == 0 {
 		addrs, err = net.DefaultResolver.LookupIP(ctx, "ip", domain)
 	}
-	var ip net.IP
-	for _, a := range addrs {
-		if a.To4() != nil {
-			ip = a.To4()
-			break
-		}
-		if ip == nil {
-			ip = a
-		}
-	}
+	ip := preferredAddress(addrs)
 	if ip == nil {
 		if err == nil {
 			err = errors.New("no address")
 		}
 		return nil, err
 	}
+	cacheLookup(domain, ip)
+	return ip, nil
+}
+
+// knownLookup is what needs no lookup: the address given by SetServerAddresses, or one looked up within
+// the last lookupTTL.
+func knownLookup(domain string) (net.IP, bool) {
+	lookupMu.Lock()
+	defer lookupMu.Unlock()
+	if given := serverAddresses[domain]; given != nil {
+		return given, true
+	}
+	if hit, ok := lookupCache[domain]; ok && time.Now().Before(hit.until) {
+		return hit.ip, true
+	}
+	return nil, false
+}
+
+// cacheLookup keeps a looked-up address for lookupTTL.
+func cacheLookup(domain string, ip net.IP) {
 	lookupMu.Lock()
 	if len(lookupCache) > 512 {
 		lookupCache = map[string]cachedLookup{}
 	}
 	lookupCache[domain] = cachedLookup{ip, time.Now().Add(lookupTTL)}
 	lookupMu.Unlock()
-	return ip, nil
+}
+
+// preferredAddress is the first IPv4 address of addrs, or the first of them when none is.
+func preferredAddress(addrs []net.IP) net.IP {
+	var ip net.IP
+	for _, a := range addrs {
+		if a.To4() != nil {
+			return a.To4()
+		}
+		if ip == nil {
+			ip = a
+		}
+	}
+	return ip
 }
 
 // listedNameServer returns the plain (UDP or TCP) DNS server of the config whose domain list
