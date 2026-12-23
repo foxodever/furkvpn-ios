@@ -1,0 +1,38 @@
+# XcodeGen: `xcodegen generate` делает Otvetchik.xcodeproj (сам проект в git не хранится).
+# iOS 26+: интерфейс на Liquid Glass (glassEffect, GlassEffectContainer, стеклянные кнопки и панель вкладок).
+name: Otvetchik
+options:
+  bundleIdPrefix: com.furryllc
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEAD_CODE_STRIPPING: YES
+targets:
+  Otvetchik:
+    type: application
+    platform: iOS
+    sources: [Otvetchik]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.furryllc.otvetchik
+        PRODUCT_NAME: Otvetchik
+        INFOPLIST_FILE: Otvetchik/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  Otvetchik:
+    build:
+      targets:
+        Otvetchik: all
+    run:
+      config: Debug
+    archive:
+      config: Release

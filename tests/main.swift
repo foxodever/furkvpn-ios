@@ -1,0 +1,90 @@
+import Foundation
+var failures = 0
+func check(_ c: Bool, _ msg: String) { if !c { failures += 1; print("FAIL:", msg) } else { print("ok  ", msg) } }
+let d = VKAPI.decoder
+func dec<T: Decodable>(_ t: T.Type, _ s: String) -> T? { do { return try d.decode(T.self, from: Data(s.utf8)) } catch { print("decode error:", error); return nil } }
+
+// groups.getById — new and old shapes
+check(dec(GroupsById.self, #"{"groups":[{"id":1,"name":"Test","screen_name":"test","photo_100":"https://x/1.jpg"}],"profiles":[]}"#)?.groups.first?.screenName == "test", "groups.getById new shape")
+check(dec(GroupsById.self, #"[{"id":2,"name":"Old"}]"#)?.groups.first?.id == 2, "groups.getById old array shape")
+
+// envelope error
+struct Env: Decodable { struct F: Decodable { let errorCode: Int; let errorMsg: String }; let error: F? }
+check(dec(Env.self, #"{"error":{"error_code":5,"error_msg":"User authorization failed","request_params":[]}}"#)?.error?.errorCode == 5, "error envelope")
+
+// conversations
+let conv = #"""
+{"count":2,"items":[{"conversation":{"peer":{"id":123,"type":"user","local_id":123},"last_message_id":10,"in_read":9,"out_read":8,"unread_count":2,"can_write":{"allowed":true}},
+"last_message":{"date":1700000000,"from_id":123,"id":10,"out":0,"attachments":[{"type":"photo","photo":{"sizes":[{"type":"m","url":"https://p/m.jpg","width":130,"height":100},{"type":"x","url":"https://p/x.jpg","width":604,"height":464}]}},{"type":"weird_new_type","weird_new_type":{"a":[1,2]}}],"conversation_message_id":5,"fwd_messages":[],"important":false,"peer_id":123,"random_id":0,"text":""}},
+{"conversation":{"peer":{"id":2000000001,"type":"chat"},"chat_settings":{"title":"Беседа клиентов","photo":{"photo_100":"https://c/1.jpg"}},"can_write":{"allowed":false,"reason":917}},"last_message":{"date":1700000001,"from_id":-77,"id":0,"out":1,"peer_id":2000000001,"text":"Привет","conversation_message_id":42,"reply_message":{"from_id":5,"text":"вопрос"}}}],
+"profiles":[{"id":123,"first_name":"Анна","last_name":"Иванова","photo_100":"https://u/123.jpg","can_access_closed":true}],"groups":[{"id":77,"name":"G"}]}
+"""#
+if let r = dec(ConversationsResponse.self, conv) {
+  check(r.items.count == 2, "conversations items")
+  let d0 = Dialog(item: r.items[0])
+  check(d0.unread == 2 && d0.awaitingReply && d0.outRead == 8, "dialog fields")
+  let m0 = r.items[0].lastMessage!
+  check(m0.attachments.count == 2 && m0.previewText == "[Фото и ещё 1]", "attachments + preview: \(m0.previewText)")
+  check(m0.attachments[0].photo?.image(minWidth: 600)?.url == "https://p/x.jpg", "photo size pick")
+  let m1 = r.items[1].lastMessage!
+  check(m1.isOutgoing && m1.key == "c2000000001_42" && m1.replyMessage?.text == "вопрос", "chat message key/reply")
+  check(r.items[1].conversation.chatSettings?.title == "Беседа клиентов" && r.items[1].conversation.canWrite?.allowed == false, "chat settings")
+  check(PeerInfo(profile: r.profiles![0]).name == "Анна Иванова", "peer name")
+}
+
+// long poll
+let lp = #"""
+{"ts":"1235","updates":[
+ {"group_id":77,"type":"message_new","event_id":"abc","v":"5.199","object":{"message":{"date":1700000100,"from_id":123,"id":11,"out":0,"peer_id":123,"text":"Не работает VPN","conversation_message_id":6},"client_info":{"keyboard":true}}},
+ {"group_id":77,"type":"message_new","object":{"date":1700000101,"from_id":124,"id":12,"out":0,"peer_id":124,"text":"old format"}},
+ {"group_id":77,"type":"message_reply","object":{"date":1700000102,"from_id":-77,"id":13,"out":1,"peer_id":123,"text":"Ответ"}},
+ {"group_id":77,"type":"message_typing_state","object":{"state":"typing","from_id":123,"to_id":-77}},
+ {"group_id":77,"type":"wall_post_new","object":{"id":1}}
+]}
+"""#
+if let r = dec(LongPollResponse.self, lp) {
+  check(r.ts == "1235" && r.updates?.count == 5, "lp updates/ts")
+  check(r.updates?[0].message?.text == "Не работает VPN", "lp new (5.103+)")
+  check(r.updates?[1].message?.text == "old format", "lp new (old)")
+  check(r.updates?[2].message?.isOutgoing == true, "lp reply")
+  check(r.updates?[3].typing?.fromId == 123, "lp typing")
+  check(r.updates?[4].message == nil, "lp other")
+}
+check(dec(LongPollResponse.self, #"{"failed":1,"ts":30}"#)?.ts == "30", "lp failed int ts")
+check(dec(LongPollResponse.self, #"{"failed":2}"#)?.failed == 2, "lp failed 2")
+check(dec(LongPollServer.self, #"{"key":"k","server":"https://lp.vk.com/wh77","ts":"100"}"#)?.ts == "100", "lp server")
+check(dec(LongPollServer.self, #"{"key":"k","server":"https://lp.vk.com/wh77","ts":100}"#)?.ts == "100", "lp server int ts")
+let lps = dec(LongPollSettings.self, #"{"is_enabled":true,"api_version":"5.131","events":{"message_new":1,"message_reply":1,"wall_post_new":0}}"#)
+check(lps?.receivesMessages == true && lps?.apiVersion == "5.131", "lp settings")
+check(dec(LongPollSettings.self, #"{"is_enabled":0,"events":{"message_new":1}}"#)?.receivesMessages == false, "lp settings disabled")
+check(dec(SendResult.self, "456")?.id == 456, "send int")
+check(dec(SendResult.self, #"[{"peer_id":1,"message_id":789}]"#)?.id == 789, "send array")
+
+// templates
+let t = MessageTemplate(title: "x", text: "Здравствуйте, {имя}! Это {группа}.", inNotifications: false)
+check(t.rendered(firstName: "Анна", groupName: "FurkVPN") == "Здравствуйте, Анна! Это FurkVPN.", "template render")
+check(t.rendered(firstName: nil, groupName: "G") == "Здравствуйте! Это G.", "template no name: \(t.rendered(firstName: nil, groupName: "G"))")
+check(MessageTemplate(title: "", text: "Hi {NAME} $1 \\", inNotifications: false).rendered(firstName: "A$1\\", groupName: nil) == "Hi A$1\\ $1 \\", "template escaping")
+
+// group refs
+check(GroupRef.path(from: "https://vk.com/club123") == "club123", "ref club url")
+check(GroupRef.path(from: "vk.ru/furkvpn?w=wall") == "furkvpn", "ref alias")
+check(GroupRef.path(from: "123") == "club123", "ref number")
+check(GroupRef.path(from: "@public55") == "public55", "ref @")
+check(GroupRef.path(from: "  ") == nil, "ref empty")
+check(GroupRef.numericId(from: "https://m.vk.com/public777") == 777, "numeric id")
+check(GroupRef.numericId(from: "furkvpn") == nil, "numeric alias nil")
+
+// token scanner
+let tok = "vk1.a." + String(repeating: "Ab_9-", count: 30)
+check(TokenScanner.find(in: "Ваш ключ: \(tok) скопируйте") == tok, "scan new token")
+let hex = String(repeating: "a1", count: 42) + "f"
+check(TokenScanner.find(in: "key \(hex)") == hex, "scan old hex token")
+check(TokenScanner.find(in: "vk1.a.short") == nil, "scan short")
+
+// form encoding
+let body = String(decoding: VKAPI.form(["message": "Привет & спасибо=1+"]), as: UTF8.self)
+check(body == "message=%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82%20%26%20%D1%81%D0%BF%D0%B0%D1%81%D0%B8%D0%B1%D0%BE%3D1%2B", "form encoding \(body)")
+check(RuPlural.form(1, "a","b","c") == "a" && RuPlural.form(3, "a","b","c") == "b" && RuPlural.form(11, "a","b","c") == "c" && RuPlural.form(22,"a","b","c") == "b", "plural")
+print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+exit(failures == 0 ? 0 : 1)

@@ -1,0 +1,23 @@
+# Codemagic (Mac mini M2): сборка IPA «Ответчика». Запуск только вручную или через API:
+#   POST https://api.codemagic.io/builds {appId, workflowId: "otvetchik", branch: "otvetchik"}
+# Результат — артефакт build/Otvetchik-<версия>.ipa (без подписи, для переподписи).
+workflows:
+  otvetchik:
+    name: Otvetchik
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: 27.2
+    scripts:
+      - name: XcodeGen
+        script: |
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          xcodebuild -version | tee xcode.txt
+      - name: IPA
+        script: |
+          set -o pipefail
+          ./build.sh 2>&1 | tee build.log || { grep -E "error:|warning: .*deprecated" build.log | sort -u | head -80 > errors.log; exit 1; }
+    artifacts:
+      - build/Otvetchik-*.ipa
+      - "*.log"
+      - xcode.txt
