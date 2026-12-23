@@ -86,5 +86,35 @@ check(TokenScanner.find(in: "vk1.a.short") == nil, "scan short")
 let body = String(decoding: VKAPI.form(["message": "Привет & спасибо=1+"]), as: UTF8.self)
 check(body == "message=%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82%20%26%20%D1%81%D0%BF%D0%B0%D1%81%D0%B8%D0%B1%D0%BE%3D1%2B", "form encoding \(body)")
 check(RuPlural.form(1, "a","b","c") == "a" && RuPlural.form(3, "a","b","c") == "b" && RuPlural.form(11, "a","b","c") == "c" && RuPlural.form(22,"a","b","c") == "b", "plural")
+// suggester
+check(Suggester.tokens("Ёлки, НЕ работает VPN!!! 4G") == ["елки","не","работает","vpn","4g"], "tokens")
+check(Suggester.matches(Suggester.parse("не работ")!, in: Suggester.tokens("у меня не работает")), "phrase match")
+check(!Suggester.matches(Suggester.parse("не работ")!, in: Suggester.tokens("работает, не")), "phrase order")
+check(!Suggester.matches(Suggester.parse("пк")!, in: Suggester.tokens("пкм")), "short word exact")
+check(Suggester.parse("~привет")?.weight == 0.3 && Suggester.parse("не работ")?.weight == 2, "weights")
+let packURL = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Otvetchik/Resources/templates-furkvpn.json")
+if let data = try? Data(contentsOf: packURL), let pack = try? JSONDecoder().decode(TemplatePack.self, from: data) {
+    let ts = pack.messageTemplates
+    check(ts.count >= 20 && ts.filter(\.inNotifications).count <= 4, "pack loads (\(ts.count))")
+    func top(_ s: String) -> [String] { Suggester.suggest(for: s, in: ts, keywords: \.keywords).map(\.title) }
+    let cases: [(String, String)] = [
+        ("Здравствуйте, не работает впн", "Какое устройство"),
+        ("оплатил, а подписка не появилась", "Баланс, а не подписка"),
+        ("как добавить второй телефон?", "Добавить устройство"),
+        ("на мобильном интернете ничего не грузит, белые списки", "Нужен тариф «Обходы»"),
+        ("хочу отключить автопродление", "Отключить автопродление"),
+        ("сколько стоит?", "Тарифы"),
+        ("Привет", "Приветствие"),
+        ("нет пинга ни на одном сервере в happ", "Переустановить Happ"),
+    ]
+    for (msg, want) in cases {
+        let got = top(msg)
+        check(got.first == want, "suggest «\(msg)» → \(got)")
+    }
+    check(top("Привет, не работает").contains("Приветствие") == false, "weak dropped when strong exists")
+    check(top("ок спасибо").isEmpty, "no suggestion")
+} else {
+    check(false, "pack file")
+}
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

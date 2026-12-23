@@ -4,6 +4,7 @@ struct TemplatesScreen: View {
     @Environment(TemplateStore.self) private var store
     @State private var editing: MessageTemplate?
     @State private var creating: MessageTemplate?
+    @State private var restored: Int?
 
     var body: some View {
         NavigationStack {
@@ -29,7 +30,7 @@ struct TemplatesScreen: View {
                     .onDelete { store.delete(at: $0) }
                     .onMove { store.move(from: $0, to: $1) }
                 } footer: {
-                    Text("В тексте можно писать {имя} — подставится имя собеседника, и {группа} — название сообщества. Шаблоны с колокольчиком (до \(TemplateStore.notificationLimit)) появляются кнопками в уведомлениях: удерживайте уведомление, чтобы ответить, не открывая приложение.")
+                    Text("В тексте можно писать {имя} — подставится имя собеседника, и {группа} — название сообщества. По ключевым словам шаблона приложение подсказывает его в чате и в уведомлении (💡). Шаблоны с колокольчиком (до \(TemplateStore.notificationLimit)) всегда есть кнопками в уведомлениях: удерживайте уведомление, чтобы ответить, не открывая приложение.")
                 }
             }
             .overlay {
@@ -51,10 +52,23 @@ struct TemplatesScreen: View {
                 }
                 ToolbarSpacer(.fixed, placement: .topBarTrailing)
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        creating = blank()
+                    Menu {
+                        Button {
+                            creating = blank()
+                        } label: {
+                            Label("Новый шаблон", systemImage: "square.and.pencil")
+                        }
+                        if TemplateStore.hasPack {
+                            Button {
+                                restored = store.restorePack()
+                            } label: {
+                                Label("Вернуть шаблоны FurkVPN", systemImage: "arrow.counterclockwise")
+                            }
+                        }
                     } label: {
                         Image(systemName: "plus")
+                    } primaryAction: {
+                        creating = blank()
                     }
                     .accessibilityLabel("Новый шаблон")
                 }
@@ -62,10 +76,18 @@ struct TemplatesScreen: View {
             .sheet(item: $editing) { t in
                 TemplateEditor(template: t, isNew: false)
             }
+            .alert(restoredTitle,
+                   isPresented: Binding(get: { restored != nil }, set: { if !$0 { restored = nil } })) {
+                Button("OK", role: .cancel) {}
+            }
             .sheet(item: $creating) { t in
                 TemplateEditor(template: t, isNew: true)
             }
         }
+    }
+
+    private var restoredTitle: String {
+        restored == 0 ? "Все шаблоны уже на месте" : "Добавлено шаблонов: \(restored ?? 0)"
     }
 
     private func blank() -> MessageTemplate {
@@ -87,6 +109,12 @@ private struct TemplateRow: View {
                     .lineLimit(3)
             }
             Spacer(minLength: 8)
+            if !template.keywords.isEmpty {
+                Image(systemName: "lightbulb.max")
+                    .font(.footnote)
+                    .foregroundStyle(.yellow)
+                    .accessibilityLabel("Подсказывается по ключевым словам")
+            }
             if template.inNotifications {
                 Image(systemName: "bell.fill")
                     .font(.footnote)
@@ -104,11 +132,20 @@ struct TemplateEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var template: MessageTemplate
     @State private var confirmDelete = false
+    @State private var keywords: String
+    @State private var sample = ""
     let isNew: Bool
 
     init(template: MessageTemplate, isNew: Bool) {
         _template = State(initialValue: template)
+        _keywords = State(initialValue: template.keywords.joined(separator: ", "))
         self.isNew = isNew
+    }
+
+    private var parsedKeywords: [String] {
+        keywords.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     private var valid: Bool {
@@ -131,6 +168,24 @@ struct TemplateEditor: View {
                     }
                 } header: {
                     Text("Текст")
+                }
+                Section {
+                    TextField("оплат, не работ, ~привет", text: $keywords, axis: .vertical)
+                        .lineLimit(1...5)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Проверить: сообщение клиента", text: $sample, axis: .vertical)
+                        .lineLimit(1...3)
+                    if !sample.trimmingCharacters(in: .whitespaces).isEmpty {
+                        let score = Suggester.score(parsedKeywords, tokens: Suggester.tokens(sample))
+                        Label(score >= 1 ? "Подскажется" : score > 0 ? "Подскажется, если нет лучших" : "Не подскажется",
+                              systemImage: score > 0 ? "lightbulb.max.fill" : "lightbulb.slash")
+                            .foregroundStyle(score >= 1 ? Color.green : score > 0 ? Color.orange : Color.secondary)
+                    }
+                } header: {
+                    Text("Ключевые слова")
+                } footer: {
+                    Text("Через запятую. Слово ищется по началу: «оплат» — оплата, оплатил. Несколько слов — подряд: «не работ». «~» в начале — слабый признак.")
                 }
                 Section {
                     Toggle("Кнопка в уведомлениях", isOn: $template.inNotifications)
@@ -161,6 +216,7 @@ struct TemplateEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") {
                         template.title = template.title.trimmingCharacters(in: .whitespaces)
+                        template.keywords = parsedKeywords
                         store.upsert(template)
                         dismiss()
                     }

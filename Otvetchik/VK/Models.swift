@@ -458,6 +458,25 @@ struct MessageTemplate: Identifiable, Codable, Hashable {
     var title: String
     var text: String
     var inNotifications: Bool
+    /// Признаки для подсказки (см. Suggester): «оплат», «не работ», «~привет».
+    var keywords: [String] = []
+
+    init(id: UUID = UUID(), title: String, text: String, inNotifications: Bool, keywords: [String] = []) {
+        self.id = id
+        self.title = title
+        self.text = text
+        self.inNotifications = inNotifications
+        self.keywords = keywords
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        inNotifications = try c.decodeIfPresent(Bool.self, forKey: .inNotifications) ?? false
+        keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
+    }
 
     /// {имя} — имя собеседника, {группа} — название сообщества.
     func rendered(firstName: String?, groupName: String?) -> String {

@@ -173,7 +173,7 @@ struct DialogRow: View {
             Text("печатает…").foregroundStyle(Color.accentColor)
         } else if let m = dialog.lastMessage {
             if m.isOutgoing {
-                (Text("Вы: ").foregroundStyle(.primary) + Text(m.previewText).foregroundStyle(.secondary))
+                Text("\(Text("Вы: ").foregroundStyle(.primary))\(Text(m.previewText).foregroundStyle(.secondary))")
             } else {
                 Text(m.previewText).foregroundStyle(.secondary)
             }

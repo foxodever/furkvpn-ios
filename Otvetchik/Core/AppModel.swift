@@ -91,7 +91,7 @@ final class AppModel {
     func bootstrap() async {
         guard !started else { return }
         started = true
-        Notifier.registerCategories(TemplateStore.shared.inNotifications)
+        Notifier.registerCategories()
         if restore() { await startSession() }
     }
 
@@ -218,6 +218,7 @@ final class AppModel {
         var server: LongPollServer?
         var failures = 0
         var repaired = false
+        var keyResets: [Date] = []
         while !Task.isCancelled {
             do {
                 if server == nil {
@@ -232,6 +233,14 @@ final class AppModel {
                         server = s
                     } else {
                         server = nil
+                        // Ключ раз за разом сбрасывает другой клиент Long Poll того же сообщества
+                        // (например, Telegram-бот на сервере) — не перетягиваем, а опрашиваем диалоги.
+                        let now = Date()
+                        keyResets = keyResets.filter { now.timeIntervalSince($0) < 90 } + [now]
+                        if keyResets.count >= 3 {
+                            await runPolling()
+                            return
+                        }
                     }
                     await resync()
                     continue

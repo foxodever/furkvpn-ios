@@ -32,6 +32,13 @@ struct ChatScreen: View {
     private var dialog: Dialog? { model.dialogs.first { $0.peerId == peerId } }
     private var peer: PeerInfo? { model.peers[peerId] }
 
+    /// Шаблоны к последним входящим (до трёх подряд), пока на них не ответили.
+    private var suggested: [MessageTemplate] {
+        let trailing = history.messages.reversed().prefix { !$0.isOutgoing }.prefix(3)
+        guard !trailing.isEmpty else { return [] }
+        return templates.suggestions(for: trailing.reversed().map(\.text).joined(separator: "\n"))
+    }
+
     private var rows: [ChatRow] {
         var out: [ChatRow] = []
         var lastDay: Date?
@@ -88,7 +95,7 @@ struct ChatScreen: View {
         }
         .safeAreaBar(edge: .bottom) {
             Composer(text: $draft, showTemplates: $showTemplates, focused: $focused,
-                     templates: templates.items, sending: sending, canWrite: dialog?.canWrite ?? true,
+                     templates: templates.items, suggested: suggested, sending: sending, canWrite: dialog?.canWrite ?? true,
                      onTemplate: useTemplate, onSend: { send(draft) })
         }
         .navigationTitle(model.title(for: peerId))
