@@ -39,6 +39,10 @@ struct LearnStatus: Decodable {
     let version: Int?
 }
 
+private struct AIServerFailure: Decodable {
+    let error: String
+}
+
 struct AIServerError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -97,8 +101,7 @@ final class AIServer: @unchecked Sendable {
         let (data, response) = try await session.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
-            struct Failure: Decodable { let error: String }
-            if let f = try? JSONDecoder().decode(Failure.self, from: data) { throw AIServerError(message: f.error) }
+            if let f = try? JSONDecoder().decode(AIServerFailure.self, from: data) { throw AIServerError(message: f.error) }
             throw AIServerError(message: code == 401 ? "Сервер не принял ключ — подключите приложение заново (/app в боте)" : "Сервер ИИ ответил \(code)")
         }
         return try JSONDecoder().decode(T.self, from: data)
