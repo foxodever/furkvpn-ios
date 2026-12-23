@@ -6,13 +6,25 @@ final class TemplateStore {
     static let notificationLimit = 4
     private static let key = "templates.v1"
     private static let packVersionKey = "templates.packVersion"
+    private static let serverVersionKey = "templates.serverVersion"
+    private static let serverInfoKey = "templates.serverInfo"
 
     private(set) var items: [MessageTemplate]
 
+    // Шаблоны с сервера ИИ
+    private(set) var serverVersion: Int = UserDefaults.standard.integer(forKey: TemplateStore.serverVersionKey)
+    private(set) var serverInfo: String? = UserDefaults.standard.string(forKey: TemplateStore.serverInfoKey)
+    private(set) var syncing = false
+    private(set) var syncError: String?
+    @ObservationIgnored private var lastSync = Date.distantPast
+
     private init() {
         let pack = Self.loadPack()
-        let saved = UserDefaults.standard.data(forKey: Self.key)
+        var saved = UserDefaults.standard.data(forKey: Self.key)
             .flatMap { try? JSONDecoder().decode([MessageTemplate].self, from: $0) }
+        if let s = saved, let pack, s.contains(where: { $0.packKey == nil }) {
+            saved = PackMerge.adoptKeys(s, bundled: pack.messageTemplates)
+        }
         let seenVersion = UserDefaults.standard.integer(forKey: Self.packVersionKey)
 
         guard let pack, pack.version > seenVersion else {
@@ -39,6 +51,46 @@ final class TemplateStore {
     }
 
     func template(id: UUID) -> MessageTemplate? { items.first { $0.id == id } }
+    func template(packKey: String) -> MessageTemplate? { items.first { $0.packKey == packKey } }
+
+    /// Разделы в порядке первого появления; без раздела — «Мои».
+    var categories: [String] {
+        var seen: [String] = []
+        for t in items where !seen.contains(t.categoryTitle) { seen.append(t.categoryTitle) }
+        return seen
+    }
+
+    // MARK: - Сервер ИИ
+
+    /// Забрать набор с сервера (не чаще раза в 10 минут, если не force) и слить с шаблонами iPhone.
+    func sync(force: Bool = false) async {
+        guard let server = AIServer.current, !syncing else { return }
+        if !force && Date().timeIntervalSince(lastSync) < 600 { return }
+        syncing = true
+        defer { syncing = false }
+        do {
+            let pack = try await server.templates()
+            lastSync = Date()
+            syncError = nil
+            guard force || pack.version != serverVersion else { return }
+            items = PackMerge.merge(items, with: pack.messageTemplates, notifyLimit: Self.notificationLimit)
+            serverVersion = pack.version
+            serverInfo = pack.source
+            UserDefaults.standard.set(pack.version, forKey: Self.serverVersionKey)
+            UserDefaults.standard.set(pack.source, forKey: Self.serverInfoKey)
+            save()
+        } catch is CancellationError {
+        } catch {
+            syncError = error.localizedDescription
+        }
+    }
+
+    func resetServerInfo() {
+        serverVersion = 0
+        serverInfo = nil
+        UserDefaults.standard.removeObject(forKey: Self.serverVersionKey)
+        UserDefaults.standard.removeObject(forKey: Self.serverInfoKey)
+    }
 
     /// Подходящие к тексту клиента шаблоны (до трёх).
     func suggestions(for text: String, limit: Int = 3) -> [MessageTemplate] {
@@ -75,6 +127,27 @@ final class TemplateStore {
 
     func move(from source: IndexSet, to destination: Int) {
         items.move(fromOffsets: source, toOffset: destination)
+        save()
+    }
+
+    /// Шаблоны раздела в общем порядке.
+    func items(in category: String) -> [MessageTemplate] {
+        items.filter { $0.categoryTitle == category }
+    }
+
+    /// Перестановка внутри раздела (индексы — внутри раздела).
+    func move(in category: String, from source: IndexSet, to destination: Int) {
+        let slots = items.indices.filter { items[$0].categoryTitle == category }
+        var section = slots.map { items[$0] }
+        section.move(fromOffsets: source, toOffset: destination)
+        for (i, slot) in slots.enumerated() { items[slot] = section[i] }
+        save()
+    }
+
+    func delete(in category: String, at offsets: IndexSet) {
+        let section = items(in: category)
+        let ids = Set(offsets.filter { $0 < section.count }.map { section[$0].id })
+        items.removeAll { ids.contains($0.id) }
         save()
     }
 

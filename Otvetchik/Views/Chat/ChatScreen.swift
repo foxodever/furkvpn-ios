@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum ChatRow: Identifiable {
     case day(Date)
@@ -26,17 +28,67 @@ struct ChatScreen: View {
     @State private var error: String?
     @State private var canLoadOlder = false
     @State private var newTemplate: MessageTemplate?
+    @State private var files: [OutgoingFile] = []
+    @State private var showPhotoPicker = false
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var showFileImporter = false
+    @State private var showStickers = false
+    @State private var loadingFiles = false
     @FocusState private var focused: Bool
 
     private var history: ChatHistory { model.histories[peerId] ?? ChatHistory() }
     private var dialog: Dialog? { model.dialogs.first { $0.peerId == peerId } }
     private var peer: PeerInfo? { model.peers[peerId] }
 
-    /// Шаблоны к последним входящим (до трёх подряд), пока на них не ответили.
-    private var suggested: [MessageTemplate] {
-        let trailing = history.messages.reversed().prefix { !$0.isOutgoing }.prefix(3)
-        guard !trailing.isEmpty else { return [] }
-        return templates.suggestions(for: trailing.reversed().map(\.text).joined(separator: "\n"))
+    /// Последние входящие (до трёх подряд), пока на них не ответили.
+    private var trailingIncoming: [VKMessage] {
+        Array(history.messages.reversed().prefix { !$0.isOutgoing }.prefix(3).reversed())
+    }
+
+    private func render(_ t: MessageTemplate) -> String {
+        t.rendered(firstName: peer?.firstName, groupName: model.group?.name)
+    }
+
+    /// Черновик ИИ, шаблоны, которые выбрал ИИ, и подсказки по ключевым словам.
+    private var suggestions: [CarouselItem] {
+        let trailing = trailingIncoming
+        guard let last = trailing.last else { return [] }
+        var out: [CarouselItem] = []
+        var used = Set<UUID>()
+        if let ai = model.aiSuggestions[peerId], ai.lastId == nil || ai.lastId == last.id {
+            let draft = ai.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !draft.isEmpty {
+                let text = MessageTemplate(title: "", text: draft, inNotifications: false)
+                    .rendered(firstName: peer?.firstName ?? ai.firstName, groupName: model.group?.name)
+                out.append(CarouselItem(id: "draft-\(last.id)", kind: .draft,
+                                        title: ai.confident == false ? "Черновик ИИ · проверьте" : "Черновик ИИ",
+                                        text: text, category: ""))
+            }
+            for key in ai.templates {
+                guard let t = templates.template(packKey: key), used.insert(t.id).inserted else { continue }
+                out.append(.template(t, kind: .ai, text: render(t)))
+            }
+        }
+        for t in templates.suggestions(for: trailing.map(\.text).joined(separator: "\n")) where used.insert(t.id).inserted {
+            out.append(.template(t, kind: .hint, text: render(t)))
+        }
+        return out
+    }
+
+    /// Все шаблоны для большой карусели: подходящие первыми.
+    private func allItems(after suggestions: [CarouselItem]) -> [CarouselItem] {
+        let shown = Set(suggestions.map(\.id))
+        return suggestions + templates.items.filter { !shown.contains($0.id.uuidString) }
+            .map { CarouselItem.template($0, kind: .plain, text: render($0)) }
+    }
+
+    /// Стикеры, которые встречались в этом диалоге.
+    private var seenStickers: [Int] {
+        var seen = Set<Int>()
+        return history.messages.reversed()
+            .flatMap(\.attachments)
+            .compactMap { $0.sticker?.stickerId }
+            .filter { seen.insert($0).inserted }
     }
 
     private var rows: [ChatRow] {
@@ -94,9 +146,14 @@ struct ChatScreen: View {
             }
         }
         .safeAreaBar(edge: .bottom) {
-            Composer(text: $draft, showTemplates: $showTemplates, focused: $focused,
-                     templates: templates.items, suggested: suggested, sending: sending, canWrite: dialog?.canWrite ?? true,
-                     onTemplate: useTemplate, onSend: { send(draft) })
+            let suggestions = self.suggestions
+            Composer(text: $draft, showTemplates: $showTemplates, files: $files, focused: $focused,
+                     suggestions: suggestions, allItems: allItems(after: suggestions),
+                     categories: templates.categories,
+                     aiLoading: model.aiLoading.contains(peerId),
+                     sending: sending || loadingFiles, canWrite: dialog?.canWrite ?? true,
+                     onInsert: { use($0, sendNow: false) }, onSendItem: { use($0, sendNow: true) },
+                     onAttach: attach, onSend: { send(draft) })
         }
         .navigationTitle(model.title(for: peerId))
         .navigationBarTitleDisplayMode(.inline)
@@ -114,10 +171,38 @@ struct ChatScreen: View {
         .sheet(item: $newTemplate) { t in
             TemplateEditor(template: t, isNew: true)
         }
+        .sheet(isPresented: $showStickers) {
+            StickerPicker(seen: seenStickers) { id in sendSticker(id) }
+                .presentationDetents([.medium, .large])
+        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: max(1, 10 - files.count),
+                      matching: .any(of: [.images, .videos]), preferredItemEncoding: .compatible)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            photoItems = []
+            loadPicked(items)
+        }
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                for url in urls.prefix(max(0, 10 - files.count)) {
+                    do { files.append(try AttachmentLoader.load(file: url)) } catch { self.error = error.localizedDescription }
+                }
+            case .failure(let failure):
+                error = failure.localizedDescription
+            }
+        }
         .task {
             await model.openChat(peerId)
             try? await Task.sleep(for: .milliseconds(600))
             canLoadOlder = true
+        }
+        .task(id: history.messages.last?.key) {
+            guard model.aiConnected, history.loaded else { return }
+            // Короткая пауза: клиент часто пишет несколькими сообщениями подряд.
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            await model.requestAI(peer: peerId)
         }
         .onDisappear { model.closeChat(peerId) }
     }
@@ -169,6 +254,14 @@ struct ChatScreen: View {
             } label: {
                 Label("Обновить", systemImage: "arrow.clockwise")
             }
+            if model.aiConnected {
+                Button {
+                    Task { await model.requestAI(peer: peerId, force: true) }
+                } label: {
+                    Label("Новый черновик ИИ", systemImage: "sparkles")
+                }
+                .disabled(trailingIncoming.isEmpty || model.aiLoading.contains(peerId))
+            }
             if let group = model.group, let url = URL(string: "https://vk.com/gim\(group.id)?sel=\(peerId)") {
                 Link(destination: url) { Label("Открыть в ВК", systemImage: "safari") }
             }
@@ -186,25 +279,63 @@ struct ChatScreen: View {
         if let anchor { proxy.scrollTo(anchor, anchor: .top) }
     }
 
-    private func useTemplate(_ t: MessageTemplate, sendNow: Bool) {
-        let text = t.rendered(firstName: peer?.firstName, groupName: model.group?.name)
-        if sendNow || templateSendsImmediately {
-            send(text)
+    private func use(_ item: CarouselItem, sendNow: Bool) {
+        if (sendNow || templateSendsImmediately) && files.isEmpty {
+            send(item.text)
         } else {
-            draft = text
+            draft = item.text
             focused = true
         }
         withAnimation(.smooth) { showTemplates = false }
     }
 
+    private func attach(_ kind: Composer.Attach) {
+        guard files.count < 10 || kind == .sticker else {
+            error = "Не больше 10 вложений в одном сообщении"
+            return
+        }
+        switch kind {
+        case .photos: showPhotoPicker = true
+        case .file: showFileImporter = true
+        case .sticker: showStickers = true
+        }
+    }
+
+    private func loadPicked(_ items: [PhotosPickerItem]) {
+        loadingFiles = true
+        Task {
+            for item in items where files.count < 10 {
+                do { files.append(try await AttachmentLoader.load(item)) } catch { self.error = error.localizedDescription }
+            }
+            loadingFiles = false
+        }
+    }
+
     private func send(_ text: String) {
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty, !sending else { return }
+        let outgoing = files
+        guard !body.isEmpty || !outgoing.isEmpty, !sending, !loadingFiles else { return }
         sending = true
         Task {
             do {
-                try await model.send(body, to: peerId)
+                try await model.send(body, to: peerId, files: outgoing)
                 if draft.trimmingCharacters(in: .whitespacesAndNewlines) == body { draft = "" }
+                files.removeAll { f in outgoing.contains { $0.id == f.id } }
+                sentCount += 1
+            } catch {
+                self.error = error.localizedDescription
+            }
+            sending = false
+        }
+    }
+
+    private func sendSticker(_ id: Int) {
+        showStickers = false
+        guard !sending else { return }
+        sending = true
+        Task {
+            do {
+                try await model.sendSticker(id, to: peerId)
                 sentCount += 1
             } catch {
                 self.error = error.localizedDescription

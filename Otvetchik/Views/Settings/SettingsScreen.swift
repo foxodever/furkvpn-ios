@@ -15,6 +15,9 @@ struct SettingsScreen: View {
     @State private var checking = false
     @State private var checkResult: String?
     @State private var confirmLogout = false
+    @State private var confirmDisconnect = false
+    @State private var aiStatus: AIServerStatus?
+    @State private var aiStatusError: String?
 
     var body: some View {
         NavigationStack {
@@ -70,6 +73,8 @@ struct SettingsScreen: View {
                     Text("Приложение слушает Bots Long Poll API сообщества и при необходимости само включает его и события сообщений.")
                 }
 
+                aiSection
+
                 Section {
                     LabeledContent("Разрешение", value: permissionText)
                     if permission == .denied {
@@ -108,6 +113,12 @@ struct SettingsScreen: View {
             }
             .navigationTitle("Настройки")
             .task { await loadPermission() }
+            .task(id: model.aiConnected) { await loadAIStatus() }
+            .confirmationDialog("Отключить ИИ-помощника?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+                Button("Отключить", role: .destructive) { model.disconnectAI() }
+            } message: {
+                Text("Шаблоны останутся на iPhone. Подключить снова — /app в Telegram-боте.")
+            }
             .alert("Long Poll", isPresented: Binding(get: { checkResult != nil }, set: { if !$0 { checkResult = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: {
@@ -118,6 +129,66 @@ struct SettingsScreen: View {
             } message: {
                 Text("Ключ доступа будет удалён с устройства. Шаблоны останутся.")
             }
+        }
+    }
+
+    @ViewBuilder
+    private var aiSection: some View {
+        Section {
+            if model.aiConnected {
+                LabeledContent("Сервер", value: AIServer.current?.base.host() ?? "—")
+                if let s = aiStatus {
+                    LabeledContent("Модель") {
+                        Text(s.ai.configured ? s.ai.lines.joined(separator: "\n") : "не настроена")
+                            .multilineTextAlignment(.trailing)
+                    }
+                    if let v = s.templates.version {
+                        LabeledContent("Набор шаблонов", value: "версия \(v) · \(s.templates.count ?? 0) шт.")
+                    }
+                    if s.learn.running {
+                        LabeledContent("Обучение", value: s.learn.progress ?? "идёт…")
+                    }
+                } else if let e = aiStatusError {
+                    Text(e)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                } else {
+                    ProgressView()
+                }
+                Button {
+                    Task {
+                        await TemplateStore.shared.sync(force: true)
+                        await loadAIStatus()
+                    }
+                } label: {
+                    Label("Обновить шаблоны", systemImage: "arrow.triangle.2.circlepath")
+                }
+                Button("Отключить", role: .destructive) { confirmDisconnect = true }
+            } else {
+                Link(destination: URL(string: "https://t.me/furkvk_gay")!) {
+                    Label("Открыть бота в Telegram", systemImage: "paperplane")
+                }
+            }
+        } header: {
+            Text("ИИ-помощник")
+        } footer: {
+            if model.aiConnected {
+                Text("В чате над полем ввода появляется черновик ответа и подходящие шаблоны. ИИ видит последние сообщения диалога; почты, ключи и телефоны скрываются до отправки.")
+            } else {
+                Text("Отправьте боту команду /app и нажмите кнопку «Подключить приложение» на этом iPhone. После этого ИИ будет предлагать черновики ответов и собирать шаблоны из переписки.")
+            }
+        }
+    }
+
+    private func loadAIStatus() async {
+        aiStatus = nil
+        aiStatusError = nil
+        guard let server = AIServer.current else { return }
+        do {
+            aiStatus = try await server.status()
+        } catch is CancellationError {
+        } catch {
+            aiStatusError = error.localizedDescription
         }
     }
 

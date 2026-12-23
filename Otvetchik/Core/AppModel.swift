@@ -61,8 +61,15 @@ final class AppModel {
     private(set) var typing: [Int: Date] = [:]
     private(set) var live: LiveStatus = .off
     private(set) var lastEventAt: Date?
-    /// Предупреждение после входа (например, Long Poll не включился).
+    /// Предупреждение после входа (например, Long Poll не включился) или после подключения сервера ИИ.
     var notice: String?
+    var noticeTitle = "Вход выполнен"
+
+    // Сервер ИИ: черновики к диалогам
+    private(set) var aiConnected = AIServer.isConfigured
+    private(set) var aiSuggestions: [Int: AISuggestion] = [:]
+    private(set) var aiLoading: Set<Int> = []
+    private(set) var aiErrors: [Int: String] = [:]
 
     @ObservationIgnored private var liveTask: Task<Void, Never>?
     @ObservationIgnored private var started = false
@@ -101,6 +108,7 @@ final class AppModel {
         _ = await Notifier.requestAuthorization()
         await reloadDialogs()
         BackgroundRefresh.schedule()
+        await TemplateStore.shared.sync()
     }
 
     /// Проверяет ключ, включает Long Poll и сохраняет вход. Возвращает предупреждения (вход при этом удался).
@@ -185,6 +193,7 @@ final class AppModel {
                     await markReadIfNeeded(peer)
                     await Notifier.clearDelivered(peer: peer)
                 }
+                await TemplateStore.shared.sync()
             }
         case .background:
             BackgroundRefresh.schedule()
@@ -194,8 +203,49 @@ final class AppModel {
     }
 
     func open(url: URL) {
-        guard url.scheme == "otvetchik", url.host == "chat", let peer = Int(url.lastPathComponent) else { return }
+        guard url.scheme == "otvetchik" else { return }
+        if url.host == "connect" {
+            let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let server = q.first { $0.name == "server" }?.value ?? ""
+            let token = q.first { $0.name == "token" }?.value ?? ""
+            noticeTitle = "Сервер ИИ"
+            if AIServer.configure(server: server, token: token) {
+                aiConnected = true
+                aiSuggestions = [:]
+                notice = "Подключено. Шаблоны теперь собирает ИИ по ответам поддержки, а в чате появится черновик ответа."
+                Task { await TemplateStore.shared.sync(force: true) }
+            } else {
+                notice = "Ссылка подключения неверная — откройте /app в Telegram-боте ещё раз."
+            }
+            return
+        }
+        guard url.host == "chat", let peer = Int(url.lastPathComponent) else { return }
         showChat(peer)
+    }
+
+    func disconnectAI() {
+        AIServer.disconnect()
+        aiConnected = false
+        aiSuggestions = [:]
+        aiErrors = [:]
+        TemplateStore.shared.resetServerInfo()
+    }
+
+    /// Черновик и шаблоны от ИИ к последнему входящему (один раз на сообщение, если не force).
+    func requestAI(peer: Int, force: Bool = false) async {
+        guard let server = AIServer.current, let last = histories[peer]?.messages.last, !last.isOutgoing else { return }
+        if !force, let s = aiSuggestions[peer], s.lastId == last.id { return }
+        guard !aiLoading.contains(peer) else { return }
+        aiLoading.insert(peer)
+        defer { aiLoading.remove(peer) }
+        do {
+            let r = try await server.suggest(peer: peer, force: force)
+            aiSuggestions[peer] = r
+            aiErrors[peer] = r.error
+        } catch is CancellationError {
+        } catch {
+            aiErrors[peer] = error.localizedDescription
+        }
     }
 
     func showChat(_ peer: Int) {
@@ -506,13 +556,33 @@ final class AppModel {
     }
 
     func send(_ text: String, to peer: Int) async throws {
+        try await send(text, to: peer, files: [])
+    }
+
+    /// Текст и вложения (до 10): фото — фотографиями, видео и прочее — файлами.
+    func send(_ text: String, to peer: Int, files: [OutgoingFile]) async throws {
         guard let api, let group else { throw LoginError.invalidToken }
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else { return }
+        guard !body.isEmpty || !files.isEmpty else { return }
+        var attachments: [String] = []
+        for f in files.prefix(10) {
+            switch f.kind {
+            case .photo: attachments.append(try await api.uploadPhoto(peer: peer, data: f.data, fileName: f.name, mime: f.mime))
+            case .file: attachments.append(try await api.uploadDoc(peer: peer, data: f.data, fileName: f.name, mime: f.mime))
+            }
+        }
         let hadUnread = (dialogs.first { $0.peerId == peer }?.unread ?? 0) > 0
-        let id = try await api.send(peer: peer, text: body)
+        let id = try await api.send(peer: peer, text: body, attachments: attachments)
         await ingest(message: VKMessage(sentId: id, peerId: peer, fromId: -group.id, text: body), notify: false)
+        if !attachments.isEmpty { await loadHistory(peer, older: false) }
         if hadUnread { try? await api.markAsRead(peer: peer) }
+    }
+
+    func sendSticker(_ stickerId: Int, to peer: Int) async throws {
+        guard let api else { throw LoginError.invalidToken }
+        _ = try await api.send(peer: peer, text: "", stickerId: stickerId)
+        StickerShelf.remember(stickerId)
+        await loadHistory(peer, older: false)
     }
 
     func markReadIfNeeded(_ peer: Int) async {

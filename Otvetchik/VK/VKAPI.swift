@@ -32,6 +32,7 @@ final class VKAPI: @unchecked Sendable {
     let token: String
     private let session: URLSession
     private let longPollSession: URLSession
+    private let uploadSession: URLSession
 
     static let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -47,6 +48,10 @@ final class VKAPI: @unchecked Sendable {
         let l = URLSessionConfiguration.default
         l.timeoutIntervalForRequest = 45
         longPollSession = URLSession(configuration: l)
+        let u = URLSessionConfiguration.default
+        u.timeoutIntervalForRequest = 120
+        u.timeoutIntervalForResource = 600
+        uploadSession = URLSession(configuration: u)
     }
 
     private struct Envelope<T: Decodable>: Decodable {
@@ -131,10 +136,64 @@ final class VKAPI: @unchecked Sendable {
         ])
     }
 
-    func send(peer: Int, text: String) async throws -> Int {
-        try await call("messages.send", [
-            "peer_id": "\(peer)", "random_id": "\(Int32.random(in: 1...Int32.max))", "message": text,
-        ], as: SendResult.self).id
+    /// attachments — строки вида photo-1_2_key, doc-1_3; стикер уходит отдельным сообщением.
+    func send(peer: Int, text: String, attachments: [String] = [], stickerId: Int? = nil) async throws -> Int {
+        var p = ["peer_id": "\(peer)", "random_id": "\(Int32.random(in: 1...Int32.max))"]
+        if !text.isEmpty { p["message"] = text }
+        if !attachments.isEmpty { p["attachment"] = attachments.joined(separator: ",") }
+        if let stickerId { p["sticker_id"] = "\(stickerId)" }
+        return try await call("messages.send", p, as: SendResult.self).id
+    }
+
+    // MARK: - Вложения (видео — файлом: video.save ключу сообщества недоступен)
+
+    private struct UploadServer: Decodable { let uploadUrl: String }
+    private struct PhotoUpload: Decodable { let server: FlexString; let photo: String; let hash: String }
+    private struct SavedItem: Decodable { let id: Int; let ownerId: Int; let accessKey: String? }
+    private struct DocUpload: Decodable { let file: String?; let error: String?; let errorDescr: String? }
+    private struct SavedDoc: Decodable { let type: String?; let doc: SavedItem?; let audioMessage: SavedItem? }
+
+    func uploadPhoto(peer: Int, data: Data, fileName: String, mime: String) async throws -> String {
+        let server: UploadServer = try await call("photos.getMessagesUploadServer", ["peer_id": "\(peer)"])
+        let raw = try await upload(server.uploadUrl, field: "photo", data: data, fileName: fileName, mime: mime)
+        guard let up = try? Self.decoder.decode(PhotoUpload.self, from: raw), up.photo != "[]", !up.photo.isEmpty else {
+            throw VKError(code: -3, message: "ВК не принял фото")
+        }
+        let saved: [SavedItem] = try await call("photos.saveMessagesPhoto", ["photo": up.photo, "server": up.server.value, "hash": up.hash])
+        guard let p = saved.first else { throw VKError(code: -3, message: "ВК не сохранил фото") }
+        return "photo\(p.ownerId)_\(p.id)" + (p.accessKey.map { "_\($0)" } ?? "")
+    }
+
+    func uploadDoc(peer: Int, data: Data, fileName: String, mime: String) async throws -> String {
+        let server: UploadServer = try await call("docs.getMessagesUploadServer", ["peer_id": "\(peer)", "type": "doc"])
+        let raw = try await upload(server.uploadUrl, field: "file", data: data, fileName: fileName, mime: mime)
+        let up = try? Self.decoder.decode(DocUpload.self, from: raw)
+        guard let file = up?.file else {
+            throw VKError(code: -3, message: "ВК не принял файл" + ((up?.errorDescr ?? up?.error).map { ": \($0)" } ?? ""))
+        }
+        let saved: SavedDoc = try await call("docs.save", ["file": file, "title": fileName])
+        guard let d = saved.doc ?? saved.audioMessage else { throw VKError(code: -3, message: "ВК не сохранил файл") }
+        return "doc\(d.ownerId)_\(d.id)" + (d.accessKey.map { "_\($0)" } ?? "")
+    }
+
+    private func upload(_ urlString: String, field: String, data: Data, fileName: String, mime: String) async throws -> Data {
+        guard let url = URL(string: urlString) else { throw VKError(code: -3, message: "Нет адреса загрузки") }
+        let boundary = "otvetchik-\(UUID().uuidString)"
+        // Имя файла в заголовке — латиницей; настоящее уходит в docs.save (title).
+        let ext = (fileName as NSString).pathExtension
+        let safe = "file" + (ext.isEmpty ? "" : ".\(ext.filter { $0.isASCII && ($0.isLetter || $0.isNumber) })")
+        var body = Data()
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"; filename=\"\(safe)\"\r\nContent-Type: \(mime)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        do {
+            return try await uploadSession.upload(for: req, from: body).0
+        } catch let e as URLError where e.code == .cancelled {
+            throw CancellationError()
+        }
     }
 
     func markAsRead(peer: Int) async throws {

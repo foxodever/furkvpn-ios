@@ -116,5 +116,39 @@ if let data = try? Data(contentsOf: packURL), let pack = try? JSONDecoder().deco
 } else {
     check(false, "pack file")
 }
+// sha1 / keys like the server (node crypto)
+check(SHA1.hex(Data("abc".utf8)) == "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1 abc")
+check(SHA1.hex(Data()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1 empty")
+check(TemplatePack.key(for: "Какое устройство") == "263890", "pack key = server key")
+
+// pack merge
+do {
+    func T(_ title: String, _ text: String, key: String?, packText: String? = nil, bell: Bool = false) -> MessageTemplate {
+        MessageTemplate(title: title, text: text, inNotifications: bell, packKey: key, packText: packText ?? (key == nil ? nil : text))
+    }
+    let mine = T("Своё", "моё", key: nil)
+    let same = T("A", "a1", key: "k1")
+    let edited = T("B", "мой текст", key: "k2", packText: "b1")
+    let gone = T("C", "c1", key: "k3")
+    let goneEdited = T("D", "моё d", key: "k4", packText: "d1")
+    let server = [T("A2", "a2", key: "k1"), T("B", "b2", key: "k2"), T("New", "n", key: "k5", bell: true)]
+    let r = PackMerge.merge([mine, same, edited, gone, goneEdited], with: server, notifyLimit: 4)
+    check(r.map(\.title) == ["Своё", "A2", "B", "D", "New"], "merge order \(r.map(\.title))")
+    check(r[1].text == "a2" && r[1].id == same.id && r[1].packText == "a2", "merge updates untouched, keeps id")
+    check(r[2].text == "мой текст" && r[2].editedLocally, "merge keeps local edit")
+    check(r[3].packKey == nil && r[3].text == "моё d", "removed+edited becomes own")
+    check(r[4].inNotifications, "new keeps bell")
+    let bells = (0..<4).map { T("x\($0)", "x", key: "b\($0)", bell: true) }
+    check(PackMerge.merge(bells, with: bells + [T("y", "y", key: "by", bell: true)], notifyLimit: 4).filter(\.inNotifications).count == 4, "bell limit")
+    let old11 = [MessageTemplate(title: "Какое устройство", text: "свой", inNotifications: true), MessageTemplate(title: "Моё", text: "m", inNotifications: false)]
+    let bundled = [T("Какое устройство", "исходный", key: "263890")]
+    let adopted = PackMerge.adoptKeys(old11, bundled: bundled)
+    check(adopted[0].packKey == "263890" && adopted[0].editedLocally && adopted[1].packKey == nil, "adopt 1.1 templates by title")
+}
+let packJSON = #"{"version":3,"templates":[{"key":"abc123","title":"T","text":"x","category":"Оплата","keywords":["a"],"notify":true},{"title":"Какое устройство","text":"y"}]}"#
+if let pk = try? JSONDecoder().decode(TemplatePack.self, from: Data(packJSON.utf8)) {
+    let ts = pk.messageTemplates
+    check(ts[0].packKey == "abc123" && ts[0].category == "Оплата" && ts[1].packKey == "263890" && ts[1].packText == "y", "pack decode keys/categories")
+} else { check(false, "pack decode") }
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

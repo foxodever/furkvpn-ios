@@ -51,7 +51,7 @@ struct MainTabs: View {
         .tabViewBottomAccessory {
             LiveAccessory()
         }
-        .alert("Вход выполнен", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
+        .alert(model.noticeTitle, isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(model.notice ?? "")

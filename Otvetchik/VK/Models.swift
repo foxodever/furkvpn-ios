@@ -41,6 +41,8 @@ struct VKPhoto: Decodable, Hashable {
 }
 
 struct VKSticker: Decodable, Hashable {
+    let stickerId: Int?
+    let productId: Int?
     let images: [VKImage]?
     let imagesWithBackground: [VKImage]?
 
@@ -460,13 +462,23 @@ struct MessageTemplate: Identifiable, Codable, Hashable {
     var inNotifications: Bool
     /// Признаки для подсказки (см. Suggester): «оплат», «не работ», «~привет».
     var keywords: [String] = []
+    /// Раздел: «Оплата», «Подключение»… (у шаблонов с сервера его ставит ИИ).
+    var category: String = ""
+    /// Ключ шаблона в наборе сервера; nil — шаблон создан на iPhone.
+    var packKey: String?
+    /// Текст с сервера при последней синхронизации: если пользователь его не менял, следующая версия заменит.
+    var packText: String?
 
-    init(id: UUID = UUID(), title: String, text: String, inNotifications: Bool, keywords: [String] = []) {
+    init(id: UUID = UUID(), title: String, text: String, inNotifications: Bool, keywords: [String] = [],
+         category: String = "", packKey: String? = nil, packText: String? = nil) {
         self.id = id
         self.title = title
         self.text = text
         self.inNotifications = inNotifications
         self.keywords = keywords
+        self.category = category
+        self.packKey = packKey
+        self.packText = packText
     }
 
     init(from decoder: Decoder) throws {
@@ -476,7 +488,15 @@ struct MessageTemplate: Identifiable, Codable, Hashable {
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
         inNotifications = try c.decodeIfPresent(Bool.self, forKey: .inNotifications) ?? false
         keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        packKey = try c.decodeIfPresent(String.self, forKey: .packKey)
+        packText = try c.decodeIfPresent(String.self, forKey: .packText)
     }
+
+    /// Пользователь правил текст шаблона с сервера.
+    var editedLocally: Bool { packKey != nil && packText != nil && packText != text }
+
+    var categoryTitle: String { category.isEmpty ? (packKey == nil ? "Мои" : "Общее") : category }
 
     /// {имя} — имя собеседника, {группа} — название сообщества.
     func rendered(firstName: String?, groupName: String?) -> String {

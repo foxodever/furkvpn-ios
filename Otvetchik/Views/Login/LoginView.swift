@@ -245,6 +245,7 @@ struct PasteTokenView: View {
         Task {
             do {
                 let warnings = try await model.login(token: token)
+                model.noticeTitle = "Вход выполнен"
                 model.notice = warnings.isEmpty ? nil : warnings.joined(separator: "\n\n")
                 dismiss()
             } catch {
