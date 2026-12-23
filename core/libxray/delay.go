@@ -239,13 +239,7 @@ func balancerPicks(inst *core.Instance, cfg map[string]any) func() string {
 // yet too.
 func checkedServers(inst *core.Instance, cfg map[string]any) []string {
 	burst, _ := cfg["burstObservatory"].(map[string]any)
-	list, _ := burst["subjectSelector"].([]any)
-	var selectors []string
-	for _, item := range list {
-		if s, ok := item.(string); ok {
-			selectors = append(selectors, s)
-		}
-	}
+	selectors := stringList(burst["subjectSelector"])
 	if len(selectors) == 0 {
 		return nil
 	}

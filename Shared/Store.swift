@@ -273,6 +273,12 @@ enum Store {
         }
     }
 
+    /** How long the tunnel extension's last stop took and what of ("14 мс (queue 0, core 9, …)"), for Settings → Диагностика. */
+    static var tunnelStop: String? {
+        get { defaults.string(forKey: "tunnelStop") }
+        set { defaults.set(newValue, forKey: "tunnelStop") }
+    }
+
     static func tunnelError(since: Date) -> String? {
         guard let dict = defaults.dictionary(forKey: "tunnelError"), let message = dict["message"] as? String,
               let at = dict["at"] as? Double, at >= since.timeIntervalSince1970 - 1 else { return nil }

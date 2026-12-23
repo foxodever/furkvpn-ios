@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common/platform"
@@ -87,10 +88,19 @@ func Start(configJSON string, tunFd int32) error {
 	} else {
 		_ = os.Unsetenv(platform.TunFdKey)
 	}
-	cfg, err := loadConfig(withFixes(configJSON))
+	fixed := withFixes(configJSON)
+	cfg, err := loadConfig(fixed)
 	if err != nil {
 		return err
 	}
+	// With an auto-select the inbounds come in when it has chosen a server (see firstroute.go).
+	parsed, _ := parseConfig(fixed)
+	balancer := mainBalancer(parsed)
+	var held []*core.InboundHandlerConfig
+	if balancer != "" && firstRouteWait > 0 {
+		held, cfg.Inbound = cfg.Inbound, nil
+	}
+	lastStartWait = startWait{}
 	createMu.Lock()
 	inst, err := core.New(cfg)
 	createMu.Unlock()
@@ -101,18 +111,34 @@ func Start(configJSON string, tunFd int32) error {
 		_ = inst.Close()
 		return fmt.Errorf("start xray: %w", err)
 	}
-	instance = inst
 	createMu.Lock()
 	running.Store(inst)
 	// A delay test may have created its instance after this one and taken over the process-wide state.
 	restoreRunningLocked()
 	createMu.Unlock()
+	if len(held) > 0 {
+		began := time.Now()
+		route := waitForRoute(inst, parsed, balancer, firstRouteWait)
+		lastStartWait = startWait{Balancer: balancer, Route: route, Ms: time.Since(began).Milliseconds()}
+		for _, in := range held {
+			// What a start with the inbounds in the config fails with: a port taken, a bad TUN descriptor.
+			if err := core.AddInboundHandler(inst, in); err != nil {
+				running.Store(nil)
+				_ = inst.Close()
+				return fmt.Errorf("start xray: %w", err)
+			}
+		}
+	}
+	instance = inst
 	return nil
 }
 
 // Stop shuts down the running instance. The caller owns and closes the TUN descriptor afterwards.
 func Stop() error {
+	// A Start waiting for its first route holds the lock: it goes on at once (firstroute.go).
+	stopsWaiting.Add(1)
 	mu.Lock()
+	stopsWaiting.Add(-1)
 	defer mu.Unlock()
 	if instance == nil {
 		return nil

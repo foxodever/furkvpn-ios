@@ -135,6 +135,15 @@ final class VPNController: ObservableObject {
     /** «Отключиться» pressed while it was: that connect starts nothing. */
     private var cancelled = false
     private var loadTask: Task<Void, Never>?
+    /**
+     * «Отключиться» pressed, and iOS has not said "disconnecting" yet: the profile is read first, and saved when
+     * auto-reconnect has to be turned off. The screen says "disconnecting" from the press.
+     */
+    private var stopAsked: Date?
+    /** The stop under way, timed for Settings → Диагностика. */
+    private var stopTimes: (pressed: Date, profile: String, called: Date?, seen: Date?)?
+    /** How long the last stop took, and what of. */
+    @Published private(set) var lastStop: String?
 
     init() {
         observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] note in
@@ -206,6 +215,12 @@ final class VPNController: ObservableObject {
         // A connect on its way to the start shows "connecting" already, and iOS has not heard of it: its "off"
         // (which reading or saving the profile brings again) is not the end of a connection.
         if starting, connection.status != .connected, connection.status != .connecting, connection.status != .reasserting { return }
+        // The screen says "disconnecting" from the press: iOS's "connected" until the stop gets to it is not news.
+        if stopAsked != nil {
+            if connection.status == .connected || connection.status == .connecting || connection.status == .reasserting { return }
+            stopAsked = nil
+        }
+        if connection.status == .disconnecting, stopTimes != nil, stopTimes?.seen == nil { stopTimes?.seen = Date() }
         let previous = state
         switch connection.status {
         case .connected: state = .connected(since: connection.connectedDate ?? Date())
@@ -214,6 +229,10 @@ final class VPNController: ObservableObject {
         default: state = .idle
         }
         if !isConnected, via != nil { via = nil }
+        if state == .idle, let times = stopTimes {
+            stopTimes = nil
+            lastStop = Self.describe(times, ended: Date())
+        }
         if state == .idle, previous != .idle {
             if !userStopped { reportDisconnect(connection) }
             userStopped = false
@@ -391,19 +410,56 @@ final class VPNController: ObservableObject {
         // With nothing running there is no stop to come, and the flag would hide the next connection's error.
         userStopped = state != .idle
         guard let manager else { return }
+        // The press shows at once, like a connect's: iOS says "disconnecting" only when the profile has been
+        // read (and saved, with auto-reconnect), and until then the screen still said "connected".
+        let pressed = Date()
+        if state != .idle {
+            state = .stopping
+            stopAsked = pressed
+            stopTimes = (pressed, "", nil, nil)
+            Task {
+                // iOS never said it: the screen goes back to what iOS does say.
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard stopAsked == pressed else { return }
+                stopAsked = nil
+                update(manager.connection)
+            }
+        }
         Task {
             // Shortcuts and the Control Center button save the profile through their own copy of it: this one
             // may not know that their start turned auto-reconnect on, and iOS would bring the VPN right back.
             try? await manager.loadFromPreferences()
+            var profile = "прочитан"
             if manager.isOnDemandEnabled {
                 manager.isOnDemandEnabled = false
                 try? await manager.saveToPreferences()
+                profile = "сохранён"
+            }
+            if stopTimes?.pressed == pressed {
+                let now = Date()
+                stopTimes?.profile = "профиль \(profile) за \(Self.ms(pressed, now))"
+                stopTimes?.called = now
             }
             manager.connection.stopVPNTunnel()
             // The tunnel may be down already and the app not told (a Mac that slept through it): the screen
             // said "connected" with nothing left to stop. What iOS says now is what the screen shows.
             update(manager.connection)
         }
+    }
+
+    private static func ms(_ from: Date, _ to: Date) -> String {
+        "\(Int(to.timeIntervalSince(from) * 1000)) мс"
+    }
+
+    /** "620 мс: профиль прочитан за 40 мс, iOS начала через 25 мс, до «отключён» ещё 555 мс". */
+    private static func describe(_ times: (pressed: Date, profile: String, called: Date?, seen: Date?), ended: Date) -> String {
+        var parts: [String] = []
+        if !times.profile.isEmpty { parts.append(times.profile) }
+        if let called = times.called {
+            if let seen = times.seen { parts.append("iOS начала через \(ms(called, seen))") }
+            parts.append("до «отключён» ещё \(ms(times.seen ?? called, ended))")
+        }
+        return ms(times.pressed, ended) + (parts.isEmpty ? "" : ": " + parts.joined(separator: ", "))
     }
 
     /** Settings → «Переподключаться автоматически» changed: a connected VPN keeps it from now on, otherwise from the next connection. */
@@ -531,6 +587,8 @@ final class VPNController: ObservableObject {
             ("App Group", Store.groupId ?? "нет — сервер передаётся при подключении"),
             ("Уведомления через VPN", AllNetworks.describe(proto)),
             ("Последняя ошибка", lastError ?? Store.tunnelError(since: .distantPast) ?? "—"),
+            ("Последнее отключение", lastStop ?? "—"),
+            ("Расширение при отключении", Store.tunnelStop ?? "—"),
             ("Подпись приложения", SignatureReport.app),
             ("Подпись расширения", SignatureReport.tunnel),
             ("Профиль подписи приложения", SignatureReport.appProfile),

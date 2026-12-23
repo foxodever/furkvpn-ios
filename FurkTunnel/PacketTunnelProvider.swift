@@ -199,8 +199,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /** The addresses of the subscription's names as the last start looked them up (Core.prepareTunnel), in this extension's own settings. */
     private static let rememberedKey = "rememberedAddresses"
 
-    /** How long each step of a start took, for the log: "1240 ms (network 12, lookups 310, …)". */
-    private final class StartClock: @unchecked Sendable {
+    /** How long each step of a start or a stop took, for the log: "1240 ms (network 12, lookups 310, …)". */
+    private final class StepClock: @unchecked Sendable {
         private let lock = NSLock()
         private let began = DispatchTime.now()
         private var last = DispatchTime.now()
@@ -257,6 +257,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         // The extension may use about 50 MB; the Go runtime has to collect garbage before that.
         LibxraySetMemoryLimit(32, 50)
+        // A stop of the tunnel before this one may have left it on.
+        LibxraySkipStartWait(false)
         Store.setTunnelError(nil)
         guard let payload = startPayload(options) else {
             let error = Self.failure("Нет данных сервера: откройте FurkVPN и подключитесь из приложения")
@@ -265,7 +267,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         self.payload = payload
-        let clock = StartClock()
+        let clock = StepClock()
         if (protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true {
             let port = Int(LibxrayFreeLocalPort())
             bridge = port > 0 ? PingBridge(port: port, user: "furk", pass: UUID().uuidString) : nil
@@ -350,22 +352,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         LibxrayDebugNote("stop requested, reason \(reason.rawValue)")
+        // A start of the core waiting for its first route (up to 3 s, on the queue below) goes on at once.
+        LibxraySkipStartWait(true)
+        let clock = StepClock()
         queue.async {
+            clock.step("queue")
             // A reload still applying the tunnel's settings must not start the core again after this.
             self.stopping = true
             self.retryWork?.cancel()
             self.retryWork = nil
             self.pauseWatchdog(forGood: true)
             self.stopWatchers()
+            clock.step("watchers")
             self.stopCore()
+            clock.step("core")
             LibxrayDebugNote("stopped")
             WidgetState.change { $0.vpn = .off }
+            clock.step("widgets")
             // Not stopped by the user: say why (Settings → «Уведомлять об отключении VPN»), then let go.
             var finished = false
             let finish = {
                 self.queue.async {
                     guard !finished else { return }
                     finished = true
+                    clock.step("notice")
+                    // The log goes with this process: the app shows this in Settings → Диагностика.
+                    Store.tunnelStop = clock.summary
                     completionHandler()
                 }
             }
@@ -555,6 +567,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let config = try Core.buildTunnelConfig(raw: raw, options: options)
         let error = LibxrayStartTunnel(config, tunFd)
         if !error.isEmpty { throw Self.failure(error) }
+        // An auto-select lets traffic in when its first route has answered (core/libxray/firstroute.go).
+        let waited = LibxrayStartWait()
+        if waited.contains("\"balancer\"") { LibxrayDebugNote("auto-select chose its first server before traffic was let in: \(waited)") }
     }
 
     /** Must run on [queue]. Keeps what the core has counted. */
