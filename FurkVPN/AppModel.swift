@@ -873,10 +873,11 @@ final class AppModel: ObservableObject {
         let interface = vpn.isActive && bridge == nil ? PhysicalNetwork.shared.interfaceName : nil
         var ms: Int64?
         if let raw = Store.config(for: entry.key) {
-            ms = await Task.detached(priority: .userInitiated) {
+            // On a thread of its own: up to sixteen of these wait at once, more than Swift has threads for tasks.
+            ms = await OwnThread.run {
                 if let bridge { return Core.ping(config: raw, url: url, bridge: bridge) }
                 return Core.ping(config: raw, url: url, interface: interface)
-            }.value
+            }
         }
         pings[entry.key] = ms.map(Ping.ok) ?? .failed
     }
