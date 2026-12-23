@@ -1,5 +1,5 @@
 import Foundation
-import Libxray
+import Furkcore
 
 /**
  * How the re-signing tool signed the app and the VPN extension (Settings → Диагностика): iOS matches the
@@ -21,7 +21,7 @@ enum SignatureReport {
 
     private static func describe(executable: URL?) -> String {
         guard let path = executable?.path else { return "файл не найден" }
-        guard let info = try? JSONDecoder().decode(Info.self, from: Data(LibxraySignatureInfo(path).utf8)) else { return "не прочитать" }
+        guard let info = try? JSONDecoder().decode(Info.self, from: Data(FurkcoreSignatureInfo(path).utf8)) else { return "не прочитать" }
         if let error = info.error { return error }
         var lines = ["ID подписи: \(info.identifier ?? "—"), команда: \(info.team ?? "—")"]
         guard let xml = info.entitlements,

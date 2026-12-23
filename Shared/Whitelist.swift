@@ -1,5 +1,5 @@
 import Foundation
-import Libxray
+import Furkcore
 import Network
 
 /**
@@ -77,7 +77,7 @@ struct WhitelistConfig: Codable, Equatable {
 enum Whitelist {
     /** The check's sites' host names: the extension resolves them and keeps them out of the tunnel's routes. */
     static func hosts(_ config: WhitelistConfig) -> [String] {
-        LibxrayWhitelistHosts(config.json).split(separator: ",").map(String.init)
+        FurkcoreWhitelistHosts(config.json).split(separator: ",").map(String.init)
     }
 
     /**
@@ -93,7 +93,7 @@ enum Whitelist {
             var allowed: [ProbeResult]?
         }
         let given = (try? JSONEncoder().encode(addresses)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-        let text = LibxrayWhitelistCheck(config.json, given, pinnedOnly, interface ?? "")
+        let text = FurkcoreWhitelistCheck(config.json, given, pinnedOnly, interface ?? "")
         let a = try? JSONDecoder().decode(Answer.self, from: Data(text.utf8))
         return WhitelistCheck(time: Date(), status: a?.status ?? .noInternet, network: network,
                               blocked: a?.blocked ?? [], allowed: a?.allowed ?? [])
@@ -120,14 +120,14 @@ enum Whitelist {
      */
     static func target(old: WhitelistStatus, new: WhitelistStatus, current: String, servers: [ServerEntry],
                        config: WhitelistConfig, autoSwitched: String?, previous: String?, chained: Bool = false) -> ServerEntry? {
-        let key = LibxrayWhitelistTarget(old.rawValue, new.rawValue, current, serversJSON(servers), config.json,
+        let key = FurkcoreWhitelistTarget(old.rawValue, new.rawValue, current, serversJSON(servers), config.json,
                                          autoSwitched ?? "", previous ?? "", chained)
         return key.isEmpty ? nil : servers.first { $0.key == key }
     }
 
     /** Servers made for white lists ("Все операторы", "LTE"): while they are on, the only ones worth pinging. */
     static func pingKeys(_ servers: [ServerEntry], config: WhitelistConfig) -> Set<String> {
-        let text = LibxrayWhitelistPingServers(serversJSON(servers), config.json)
+        let text = FurkcoreWhitelistPingServers(serversJSON(servers), config.json)
         return Set((try? JSONDecoder().decode([String].self, from: Data(text.utf8))) ?? [])
     }
 
@@ -138,7 +138,7 @@ enum Whitelist {
             // an interface of the phone's with an address tells it then (Wi-Fi that is on but not joined has none).
             let physical: [NWInterface.InterfaceType] = [.wifi, .cellular, .wiredEthernet]
             let listed = path.availableInterfaces.filter { physical.contains($0.type) }
-            let usable = Set(LibxrayUsableInterfaces(listed.map(\.name).joined(separator: ",")).split(separator: ",").map(String.init))
+            let usable = Set(FurkcoreUsableInterfaces(listed.map(\.name).joined(separator: ",")).split(separator: ",").map(String.init))
             let online = listed.filter { usable.contains($0.name) }
             guard let first = online.first(where: { path.usesInterfaceType($0.type) }) ?? online.first else { return "none" }
             switch first.type {

@@ -48,12 +48,12 @@ workflows:
         script: |
           # Rebuilt only when core/ changed: the framework stays in the cache with the hash of the sources.
           hash=$(find core -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) | sort | xargs shasum | shasum | cut -c1-40)
-          if [ -d Frameworks/Libxray.xcframework ] && [ "$(cat Frameworks/core.hash 2>/dev/null)" = "$hash" ]; then
+          if [ -d Frameworks/Furkcore.xcframework ] && [ "$(cat Frameworks/core.hash 2>/dev/null)" = "$hash" ]; then
             echo "Cached framework of $hash"
           else
             rm -rf Frameworks && mkdir -p Frameworks
             (cd core && gomobile init && gomobile bind -target=ios/arm64,iossimulator/arm64,maccatalyst/arm64,maccatalyst/amd64 \
-              -iosversion=15.0 -trimpath -ldflags="-s -w -buildid= -checklinkname=0" -o ../Frameworks/Libxray.xcframework ./libxray) 2>&1 | tee core.log
+              -iosversion=15.0 -trimpath -ldflags="-s -w -buildid= -checklinkname=0" -o ../Frameworks/Furkcore.xcframework ./furkcore) 2>&1 | tee core.log
             echo "$hash" > Frameworks/core.hash
           fi
       - name: The app

@@ -120,9 +120,9 @@ struct SettingsView: View {
                         Text(Http.appVersion).foregroundColor(.secondary)
                     }
                     HStack {
-                        Text("Ядро Xray")
+                        Text("Ядро")
                         Spacer()
-                        Text(Core.xrayVersion).foregroundColor(.secondary)
+                        Text(Core.version).foregroundColor(.secondary)
                     }
                     Button("Политика конфиденциальности") { openLink(model.config.site.privacyUrl) }
                     Button("Пользовательское соглашение") { openLink(model.config.site.termsUrl) }

@@ -8,7 +8,7 @@ import (
 	"os"
 	"sync"
 
-	"furkvpn/core/libxray"
+	"furkvpn/core/furkcore"
 )
 
 func main() {
@@ -23,7 +23,7 @@ func main() {
 	if err := json.Unmarshal(raw, &configs); err != nil {
 		panic(err)
 	}
-	fmt.Println("xray", libxray.XrayVersion(), "configs:", len(configs))
+	fmt.Println("xray", furkcore.CoreVersion(), "configs:", len(configs))
 	type res struct {
 		remarks string
 		ms      int64
@@ -35,7 +35,7 @@ func main() {
 	for i, c := range configs {
 		var meta struct{ Remarks string `json:"remarks"` }
 		_ = json.Unmarshal(c, &meta)
-		if err := libxray.ValidateConfig(string(c)); err != nil {
+		if err := furkcore.ValidateConfig(string(c)); err != nil {
 			out[i] = res{meta.Remarks, -1, fmt.Errorf("invalid: %w", err)}
 			continue
 		}
@@ -44,7 +44,7 @@ func main() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			ms, err := libxray.MeasureDelay(c, *url, 5000)
+			ms, err := furkcore.MeasureDelay(c, *url, 5000)
 			out[i] = res{remarks, ms, err}
 		}(i, string(c), meta.Remarks)
 	}

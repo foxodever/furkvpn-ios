@@ -21,7 +21,7 @@ enum TunnelMessage: Codable {
 }
 
 /**
- * The tunnel extension's ping bridge (core/libxray/pingbridge.go): a SOCKS inbound of its core on 127.0.0.1
+ * The tunnel extension's ping bridge (core/furkcore/pingbridge.go): a SOCKS inbound of its core on 127.0.0.1
  * behind this password, with a new one for each start of the tunnel. Only while the tunnel takes every
  * connection (Settings → «Уведомления через VPN»): the app's pings get past it only this way then.
  */

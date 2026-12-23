@@ -1,5 +1,5 @@
 import Foundation
-import Libxray
+import Furkcore
 import Network
 import NetworkExtension
 import os
@@ -63,7 +63,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
      * tunnel's provider — an IPA re-signed with the app's App ID for the extension too — or the network was
      * not ready) — the core runs unbound, its servers are out of the tunnel's routes, and nothing goes direct.
      * Up to 1.3.2 every build ran like this: the tunnel's routes hid the phone's default route from the kernel
-     * (core/libxray/tunroutes.go).
+     * (core/furkcore/tunroutes.go).
      */
     private var compat = false
     /** Compatibility mode may only mean a network that was not ready when asked: it is asked once more, once per network. */
@@ -106,7 +106,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /**
      * Settings → «Уведомления через VPN»: the profile has the tunnel take every connection (includeAllNetworks),
      * and iOS no longer keeps the addresses out of the routes outside it. The app's pings come to the core through
-     * this bridge instead (core/libxray/pingbridge.go) and go out from here, as the core's own connections do.
+     * this bridge instead (core/furkcore/pingbridge.go) and go out from here, as the core's own connections do.
      */
     private var bridge: PingBridge?
     /** How many times the core has been started: a look that spans a restart knows its answers are about another core. On [queue]. */
@@ -256,9 +256,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         // The extension may use about 50 MB; the Go runtime has to collect garbage before that.
-        LibxraySetMemoryLimit(32, 50)
+        FurkcoreSetMemoryLimit(32, 50)
         // A stop of the tunnel before this one may have left it on.
-        LibxraySkipStartWait(false)
+        FurkcoreSkipStartWait(false)
         Store.setTunnelError(nil)
         guard let payload = startPayload(options) else {
             let error = Self.failure("Нет данных сервера: откройте FurkVPN и подключитесь из приложения")
@@ -269,9 +269,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         self.payload = payload
         let clock = StepClock()
         if (protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true {
-            let port = Int(LibxrayFreeLocalPort())
+            let port = Int(FurkcoreFreeLocalPort())
             bridge = port > 0 ? PingBridge(port: port, user: "furk", pass: UUID().uuidString) : nil
-            LibxrayDebugNote("all networks in the tunnel, ping bridge \(port > 0 ? "on 127.0.0.1:\(port)" : "not started")")
+            FurkcoreDebugNote("all networks in the tunnel, ping bridge \(port > 0 ? "on 127.0.0.1:\(port)" : "not started")")
         }
         // The phone's network first: the core binds its connections to it.
         startPathMonitor()
@@ -279,13 +279,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             networkSignature = currentNetwork()
             return networkSignature
         }
-        LibxrayDebugNote("network: \(network.isEmpty ? "none" : network)")
-        LibxrayDebugNote("start: \(payload.serverName), options \(options?[TunnelPayload.key] != nil ? "from the app" : "none")")
-        if let app = options?[TunnelPayload.appTook] as? String { LibxrayDebugNote("the app before the start: \(app)") }
+        FurkcoreDebugNote("network: \(network.isEmpty ? "none" : network)")
+        FurkcoreDebugNote("start: \(payload.serverName), options \(options?[TunnelPayload.key] != nil ? "from the app" : "none")")
+        if let app = options?[TunnelPayload.appTook] as? String { FurkcoreDebugNote("the app before the start: \(app)") }
         clock.step("network")
         // Debug mode: does this process reach the network at all, before there is a tunnel to go into?
         if payload.debugMode == true {
-            probeBefore = LibxrayProbeNetworkVia(probeServer, queue.sync { physicalInterfaces }.joined(separator: ","))
+            probeBefore = FurkcoreProbeNetworkVia(probeServer, queue.sync { physicalInterfaces }.joined(separator: ","))
         }
         routesLanDirect = Self.lanDirect(payload.routing)
         // While this process still reaches the network: the servers' addresses, to leave them out of the routes —
@@ -297,7 +297,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pinned = pinnedOwn
         subscription = lookups.subscription
         UserDefaults.standard.set(lookups.remembered, forKey: Self.rememberedKey)
-        LibxrayDebugNote("lookups: \(lookups.note)")
+        FurkcoreDebugNote("lookups: \(lookups.note)")
         // What the tunnel borrows from the rest of the subscription: the servers of «Через VPN» and, when
         // the server is to go through a bypass from the start, the bypass.
         queue.sync {
@@ -305,14 +305,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.decideChain()
             self.pinCurrent()
         }
-        LibxrayDebugNote("servers pinned, \(pinned.exclude.count) addresses out of the tunnel, \(subscription.exclude.count) of the subscription")
+        FurkcoreDebugNote("servers pinned, \(pinned.exclude.count) addresses out of the tunnel, \(subscription.exclude.count) of the subscription")
         clock.step("lookups")
         let settings = tunnelSettings()
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
             clock.step("settings")
             if let error {
-                LibxrayDebugNote("network settings failed: \(error.localizedDescription)")
+                FurkcoreDebugNote("network settings failed: \(error.localizedDescription)")
                 Store.setTunnelError(error.localizedDescription)
                 completionHandler(error)
                 return
@@ -321,7 +321,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 do {
                     guard let fd = Self.findTunnelDescriptor() else { throw Self.failure("Не найден дескриптор туннеля") }
                     self.tunFd = fd
-                    LibxrayDebugNote("tunnel fd \(fd) \(Self.interfaceName(fd) ?? "?")")
+                    FurkcoreDebugNote("tunnel fd \(fd) \(Self.interfaceName(fd) ?? "?")")
                     // Debug mode waits for every interface's answer: its report shows them all.
                     self.probeNetwork(quick: payload.debugMode != true)
                     clock.step("probe")
@@ -329,7 +329,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     try self.startCore()
                     clock.step("core")
                     self.startWatchers()
-                    LibxrayDebugNote("started in \(clock.summary)")
+                    FurkcoreDebugNote("started in \(clock.summary)")
                     self.scheduleSelfTest()
                     completionHandler(nil)
                     // The widgets: on, and with which server (the app may not be running to tell them).
@@ -341,7 +341,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     self.scheduleWhitelistCheck(after: 2)
                 } catch {
-                    LibxrayDebugNote("start failed: \(error.localizedDescription)")
+                    FurkcoreDebugNote("start failed: \(error.localizedDescription)")
                     os_log("start failed: %{public}@", log: self.log, type: .error, error.localizedDescription)
                     Store.setTunnelError(error.localizedDescription)
                     completionHandler(Self.failure(error.localizedDescription))
@@ -351,9 +351,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        LibxrayDebugNote("stop requested, reason \(reason.rawValue)")
+        FurkcoreDebugNote("stop requested, reason \(reason.rawValue)")
         // A start of the core waiting for its first route (up to 3 s, on the queue below) goes on at once.
-        LibxraySkipStartWait(true)
+        FurkcoreSkipStartWait(true)
         let clock = StepClock()
         queue.async {
             clock.step("queue")
@@ -366,7 +366,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             clock.step("watchers")
             self.stopCore()
             clock.step("core")
-            LibxrayDebugNote("stopped")
+            FurkcoreDebugNote("stopped")
             WidgetState.change { $0.vpn = .off }
             clock.step("widgets")
             // Not stopped by the user: say why (Settings → «Уведомлять об отключении VPN»), then let go.
@@ -447,7 +447,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.async {
             guard Date().timeIntervalSince(self.lastWoke) > 60 else { return }
             self.lastWoke = Date()
-            LibxrayDebugNote("awake after \(Int(seconds / 60)) min asleep")
+            FurkcoreDebugNote("awake after \(Int(seconds / 60)) min asleep")
             if seconds >= Self.deadSleep, self.running, !self.reloading, !self.stopping {
                 self.lastHealthRestart = Date()
                 self.restartCore("awake after a long sleep")
@@ -538,16 +538,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var options = Core.TunnelOptions(logLevel: "warning", routing: payload.routing, fallback: fallback, interface: interface,
                                          noDirect: compat, bridge: bridge,
                                          routeServers: routePinned.configs.isEmpty ? nil : routePinned.configs)
-        LibxrayDebugNote("bound to \(interface ?? "nothing")\(compat ? ", compatibility mode" : "")")
+        FurkcoreDebugNote("bound to \(interface ?? "nothing")\(compat ? ", compatibility mode" : "")")
         if running { stopCore() }
-        LibxrayDebugNote("core starting")
+        FurkcoreDebugNote("core starting")
         do {
             try launch(pinned.config.isEmpty ? payload.config : pinned.config, options)
         } catch {
             // What the tunnel borrows from the rest of the subscription (a bypass, the servers of «Через VPN»)
             // may be what the core didn't take: once more with the connected server alone.
             guard chainVia != nil || options.routeServers != nil else { throw error }
-            LibxrayDebugNote("start with borrowed servers failed (\(error.localizedDescription)): the connected server alone")
+            FurkcoreDebugNote("start with borrowed servers failed (\(error.localizedDescription)): the connected server alone")
             chainVia = nil
             pinned = pinnedOwn
             options.routeServers = nil
@@ -556,7 +556,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         running = true
         coreGeneration += 1
         serverKey = payload.serverKey
-        if let via = chainVia { LibxrayDebugNote("\(payload.serverName) through \(via.remarks)") }
+        if let via = chainVia { FurkcoreDebugNote("\(payload.serverName) through \(via.remarks)") }
         os_log("core started: %{public}@", log: log, payload.serverName)
         // Whether the server answers by itself, and through what when it doesn't (the look's own starts need none).
         if chain != nil, !chainSwitching { scheduleChainLook(after: Self.chainLookAfter) }
@@ -565,20 +565,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /** Builds the tunnel's config around [raw] and starts the core with it. Must run on [queue]. */
     private func launch(_ raw: String, _ options: Core.TunnelOptions) throws {
         let config = try Core.buildTunnelConfig(raw: raw, options: options)
-        let error = LibxrayStartTunnel(config, tunFd)
+        let error = FurkcoreStartTunnel(config, tunFd)
         if !error.isEmpty { throw Self.failure(error) }
-        // An auto-select lets traffic in when its first route has answered (core/libxray/firstroute.go).
-        let waited = LibxrayStartWait()
-        if waited.contains("\"balancer\"") { LibxrayDebugNote("auto-select chose its first server before traffic was let in: \(waited)") }
+        // An auto-select lets traffic in when its first route has answered (core/furkcore/firstroute.go).
+        let waited = FurkcoreStartWait()
+        if waited.contains("\"balancer\"") { FurkcoreDebugNote("auto-select chose its first server before traffic was let in: \(waited)") }
     }
 
     /** Must run on [queue]. Keeps what the core has counted. */
     private func stopCore() {
         guard running else { return }
         sampleTraffic()
-        LibxrayDebugNote("core stopping")
-        _ = LibxrayStop(nil)
-        LibxrayDebugNote("core stopped")
+        FurkcoreDebugNote("core stopping")
+        _ = FurkcoreStop(nil)
+        FurkcoreDebugNote("core stopped")
         running = false
     }
 
@@ -593,7 +593,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         retryWork?.cancel()
         retryWork = nil
         os_log("restarting the core: %{public}@", log: log, why)
-        LibxrayDebugNote("restart: \(why)")
+        FurkcoreDebugNote("restart: \(why)")
         reasserting = true
         do {
             try startCore()
@@ -609,14 +609,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func restartFailed(_ error: Error) {
         let endless = killSwitch
         guard !Self.isPermanent(error), endless || retryAttempt < Self.restartRetry.count else {
-            LibxrayDebugNote("restart failed, giving up: \(error.localizedDescription)")
+            FurkcoreDebugNote("restart failed, giving up: \(error.localizedDescription)")
             Store.setTunnelError(error.localizedDescription)
             giveUp(error)
             return
         }
         let pause = Self.restartRetry[min(retryAttempt, Self.restartRetry.count - 1)]
         retryAttempt += 1
-        LibxrayDebugNote("restart failed (\(error.localizedDescription)): try \(retryAttempt) in \(Int(pause)) s\(endless ? ", kill switch" : "")")
+        FurkcoreDebugNote("restart failed (\(error.localizedDescription)): try \(retryAttempt) in \(Int(pause)) s\(endless ? ", kill switch" : "")")
         // The tries of a VPN without the kill switch are over by now: this one's go on.
         if retryAttempt == Self.restartRetry.count + 1 {
             StopNotices.post("Kill switch", "Интернет закрыт, пока VPN переподключается")
@@ -633,8 +633,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func sampleTraffic() {
-        totalUp += LibxrayQueryStats("inbound>>>tun-in>>>traffic>>>uplink", true)
-        totalDown += LibxrayQueryStats("inbound>>>tun-in>>>traffic>>>downlink", true)
+        totalUp += FurkcoreQueryStats("inbound>>>tun-in>>>traffic>>>uplink", true)
+        totalDown += FurkcoreQueryStats("inbound>>>tun-in>>>traffic>>>downlink", true)
     }
 
     // MARK: Watchers
@@ -655,8 +655,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let interfaces = physicalInterfaces.joined(separator: ",")
         // [quick], at the start: once the unbound query and the first interface's have answered, the answer of
         // another interface changes nothing below, and mobile data asked from under Wi-Fi takes its time.
-        probeResult = quick ? LibxrayProbeNetworkQuick(probeServer, interfaces) : LibxrayProbeNetworkVia(probeServer, interfaces)
-        LibxrayDebugNote("network probe \(probeResult)")
+        probeResult = quick ? FurkcoreProbeNetworkQuick(probeServer, interfaces) : FurkcoreProbeNetworkVia(probeServer, interfaces)
+        FurkcoreDebugNote("network probe \(probeResult)")
         let result = (try? JSONDecoder().decode([String: String].self, from: Data(probeResult.utf8))) ?? [:]
         compat = result["unbound"]?.hasPrefix("ok") != true && !pinned.exclude.isEmpty
         coreInterface = compat ? nil : physicalInterfaces.first(where: { result[$0]?.hasPrefix("ok") == true })
@@ -675,11 +675,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard compat, !compatRechecked, let interface = physicalInterfaces.first else { return }
         let server = probeServer
         let work = DispatchWorkItem { [weak self] in
-            guard LibxrayProbeDNS("\(server):53", interface).hasPrefix("ok") else { return }
+            guard FurkcoreProbeDNS("\(server):53", interface).hasPrefix("ok") else { return }
             self?.queue.async {
                 guard let self, self.running, self.compat, !self.compatRechecked else { return }
                 self.compatRechecked = true
-                LibxrayDebugNote("the network answers on \(interface): probing again")
+                FurkcoreDebugNote("the network answers on \(interface): probing again")
                 self.reload(nil, newNetwork: true) {}
             }
         }
@@ -707,7 +707,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         for (_, connection) in connections { connection.start(queue: probeQueue) }
         let viaProvider = createTCPConnection(to: NWHostEndpoint(hostname: probeServer, port: "53"), enableTLS: false,
                                               tlsParameters: nil, delegate: nil)
-        let outside = LibxrayProbeDNS("\(Self.probeExcluded):53", "")
+        let outside = FurkcoreProbeDNS("\(Self.probeExcluded):53", "")
         let left = 2 - Date().timeIntervalSince(started)
         if left > 0 { Thread.sleep(forTimeInterval: left) }
         var lines: [String] = []
@@ -850,10 +850,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
      */
     private func currentNetwork() -> String {
         if let path = monitor?.currentPath, path.status == .satisfied, let primary = Core.physicalInterfaces(path).first {
-            let signature = LibxrayInterfaceSignature(primary)
+            let signature = FurkcoreInterfaceSignature(primary)
             if !signature.isEmpty { return signature }
         }
-        return LibxrayNetworkSignature()
+        return FurkcoreNetworkSignature()
     }
 
     /**
@@ -881,7 +881,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard self.alive, now != self.networkSignature, self.currentNetwork() == now else { return }
             self.networkSignature = now
             self.compatRechecked = false
-            LibxrayDebugNote("network: \(now.isEmpty ? "none" : now)")
+            FurkcoreDebugNote("network: \(now.isEmpty ? "none" : now)")
             // No network: the next one starts the core afresh, even if it is the same one again.
             guard !now.isEmpty else { return }
             self.reload(nil, newNetwork: true) {
@@ -905,7 +905,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
      */
     private func checkAutoSelectNow(afterSleep: Bool) {
         guard let key = queue.sync(execute: { running ? serverKey : nil }) else { return }
-        let answer = LibxrayAutoSelectCheck(afterSleep)
+        let answer = FurkcoreAutoSelectCheck(afterSleep)
         struct Check: Decodable {
             var restart: Bool
             var best: String
@@ -932,7 +932,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         healthQueue.asyncAfter(deadline: .now() + 15) { [weak self] in
             guard let self else { return }
             let bound = self.queue.sync { self.coreInterface }
-            let steps = LibxrayDiagnoseRunning("https://www.gstatic.com/generate_204", bound ?? "")
+            let steps = FurkcoreDiagnoseRunning("https://www.gstatic.com/generate_204", bound ?? "")
             self.queue.async {
                 if self.running { self.sampleTraffic() }
                 let before = self.probeBefore.isEmpty ? "—" : self.probeBefore
@@ -946,8 +946,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     + "\(self.compat ? ", режим совместимости (без «напрямую»)" : ""), вне туннеля адресов серверов: \(self.pinned.exclude.count), всей подписки: \(self.subscription.exclude.count).\n"
                     + "Другие пути с туннелем: \(self.otherWays)\n"
                     + "\(steps)\nОшибки ядра:\n"
-                    + String(LibxrayDebugErrors(8).suffix(1600))
-                LibxrayDebugNote("self-test done")
+                    + String(FurkcoreDebugErrors(8).suffix(1600))
+                FurkcoreDebugNote("self-test done")
                 self.gaveUp = true
                 self.pauseWatchdog(forGood: true)
                 WidgetState.change { $0.vpn = .off }
@@ -985,7 +985,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         memoryWatchedUntil = nil
         let mb = { (bytes: UInt64) in String(format: "%.1f", Double(bytes) / 1_048_576) }
-        LibxrayDebugNote("pings through the bridge: memory \(mb(before)) MB before, \(mb(most)) MB at the most")
+        FurkcoreDebugNote("pings through the bridge: memory \(mb(before)) MB before, \(mb(most)) MB at the most")
     }
 
     /** What iOS counts against the extension's limit (phys_footprint), in bytes. */
@@ -1006,7 +1006,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         queue.async { self.messagesReceived += 1 }
         guard let message = TunnelMessage.decode(messageData) else {
-            LibxrayDebugNote("message not understood (\(messageData.count) bytes)")
+            FurkcoreDebugNote("message not understood (\(messageData.count) bytes)")
             completionHandler?(nil)
             return
         }
@@ -1016,7 +1016,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // (150 lines) in a couple of minutes — the lines about the network and the restarts too.
             break
         default:
-            LibxrayDebugNote("message \(message)".prefix(80).description)
+            FurkcoreDebugNote("message \(message)".prefix(80).description)
         }
         switch message {
         case .stats:
@@ -1028,12 +1028,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case let .debug(url):
             // The test request takes seconds: not on the core's queue.
             healthQueue.async {
-                let check = LibxrayCheckRunning(url, 5000)
+                let check = FurkcoreCheckRunning(url, 5000)
                 self.queue.async {
                     if self.running { self.sampleTraffic() }
                     let debug = TunnelDebug(running: self.running, server: self.payload?.serverName, descriptor: self.tunFd,
                                             interface: Self.interfaceName(self.tunFd), up: self.totalUp, down: self.totalDown,
-                                            check: check, log: LibxrayDebugLog())
+                                            check: check, log: FurkcoreDebugLog())
                     completionHandler?(try? JSONEncoder().encode(debug))
                 }
             }
@@ -1192,14 +1192,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard !keys.isEmpty else { return }
         Core.setServerAddresses(subscription.addresses)
         defer { Core.setServerAddresses([:]) }
-        // The core takes four of them at most (maxRouteServers in core/libxray/chain.go), in this order.
+        // The core takes four of them at most (maxRouteServers in core/furkcore/chain.go), in this order.
         for key in keys.sorted().prefix(6) {
             guard let raw = Store.config(for: key) else { continue }
             let fresh = Core.pinTunnelServers(raw)
             routePinned.configs[key] = fresh.config
             routePinned.exclude += fresh.exclude
         }
-        LibxrayDebugNote("«Через VPN»: \(routePinned.configs.count) servers of their own")
+        FurkcoreDebugNote("«Через VPN»: \(routePinned.configs.count) servers of their own")
     }
 
     // MARK: «Проксировать сервера»
@@ -1326,7 +1326,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 chainTrial = nil
             }
             if through != nil {
-                LibxrayDebugNote("\(plan.serverName) answers by itself again")
+                FurkcoreDebugNote("\(plan.serverName) answers by itself again")
                 _ = chainSwitch(plan, trial: nil)
             }
             return
@@ -1353,7 +1353,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 forgetTrial()
                 return
             }
-            LibxrayDebugNote("\(plan.serverName) doesn't answer by itself; through \(via.remarks): \(ms.map { "\($0) ms" } ?? "no answer")")
+            FurkcoreDebugNote("\(plan.serverName) doesn't answer by itself; through \(via.remarks): \(ms.map { "\($0) ms" } ?? "no answer")")
             if ms != nil {
                 queue.sync {
                     if chainChoices.count > 64 { chainChoices.removeAll() }
@@ -1374,7 +1374,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // Nothing works: no reason to keep the bypass servers busy with it.
             if stillThrough { chainChoices[plan.choiceKey] = "" }
         }
-        LibxrayDebugNote("\(plan.serverName): no bypass reached it")
+        FurkcoreDebugNote("\(plan.serverName): no bypass reached it")
         // White lists then change the server the way they did before this setting (on the white lists' queue:
         // a check of theirs may be moving the server right now).
         let moved: ServerEntry? = whitelistQueue.sync {
@@ -1452,7 +1452,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         // White lists just found are asked about once more before the server is moved.
         var check = Whitelist.confirmed(ask(), again: ask)
-        LibxrayDebugNote("white lists: \(check.status.rawValue)")
+        FurkcoreDebugNote("white lists: \(check.status.rawValue)")
         // The sites it needed have no addresses (their lookup failed before the tunnel): nothing learned.
         guard check.status != .unknown else { return nil }
         // "Nothing works" right after a wake-up or on a network just joined is often only too early: asked

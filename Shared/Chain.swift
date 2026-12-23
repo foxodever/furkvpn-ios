@@ -1,7 +1,7 @@
 import Foundation
-import Libxray
+import Furkcore
 
-/** What the core says about «Проксировать сервера» for a subscription (core/libxray/chainlist.go). */
+/** What the core says about «Проксировать сервера» for a subscription (core/furkcore/chainlist.go). */
 struct ChainLists: Decodable {
     /** What the API's switch says, for those who haven't touched theirs. */
     var on: Bool
@@ -29,7 +29,7 @@ enum Chain {
 
     static func lists(_ servers: [ServerEntry], config: WhitelistConfig) -> ChainLists {
         guard let data = try? JSONEncoder().encode(servers) else { return .none }
-        let text = LibxrayChainLists(String(decoding: data, as: UTF8.self), config.json)
+        let text = FurkcoreChainLists(String(decoding: data, as: UTF8.self), config.json)
         return (try? JSONDecoder().decode(ChainLists.self, from: Data(text.utf8))) ?? .none
     }
 

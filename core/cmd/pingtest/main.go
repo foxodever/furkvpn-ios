@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"furkvpn/core/libxray"
+	"furkvpn/core/furkcore"
 )
 
 func main() {
@@ -38,7 +38,7 @@ func main() {
 			var remarks struct{ Remarks string }
 			_ = json.Unmarshal([]byte(c), &remarks)
 			started := time.Now()
-			ms, err := libxray.MeasureDelay(c, *url, int32(*timeout))
+			ms, err := furkcore.MeasureDelay(c, *url, int32(*timeout))
 			results[i] = fmt.Sprintf("%-40s %6d ms  (took %v) %v", remarks.Remarks, ms, time.Since(started).Round(time.Millisecond), errOrEmpty(err))
 		}(i, string(c))
 	}

@@ -33,7 +33,7 @@ enum TunnelExtension {
  * calls and texts, AirDrop, CarPlay and the Watch stay outside (the system's defaults), and the local network
  * with «Локальная сеть напрямую» (excludeLocalNetworks). What else changes: iOS no longer keeps the addresses
  * out of the tunnel's routes outside it — the app's pings go through the extension's ping bridge
- * (core/libxray/pingbridge.go) — and while the tunnel is down but on (connecting, reconnecting) the phone has
+ * (core/furkcore/pingbridge.go) — and while the tunnel is down but on (connecting, reconnecting) the phone has
  * no network at all. A profile change applies to the next start of the tunnel.
  */
 enum AllNetworks {

@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"furkvpn/core/libxray"
+	"furkvpn/core/furkcore"
 )
 
 func main() {
@@ -26,20 +26,20 @@ func main() {
 	if err := json.Unmarshal(raw, &configs); err != nil {
 		panic(err)
 	}
-	measured, err := libxray.MeasureOutbounds(string(configs[*index]), "https://www.gstatic.com/generate_204", 5000)
+	measured, err := furkcore.MeasureOutbounds(string(configs[*index]), "https://www.gstatic.com/generate_204", 5000)
 	fmt.Println("each server separately:", measured, err)
-	if err := libxray.Start(string(configs[*index]), -1); err != nil {
+	if err := furkcore.Start(string(configs[*index]), -1); err != nil {
 		panic(err)
 	}
 	time.Sleep(5 * time.Second)
-	fmt.Println("after start:", libxray.ObservatoryStatus())
+	fmt.Println("after start:", furkcore.ObservatoryStatus())
 	started := time.Now()
-	libxray.RecheckServers()
-	fmt.Printf("recheck took %v: %s\n", time.Since(started).Round(time.Millisecond), libxray.ObservatoryStatus())
-	defer libxray.Stop()
+	furkcore.RecheckServers()
+	fmt.Printf("recheck took %v: %s\n", time.Since(started).Round(time.Millisecond), furkcore.ObservatoryStatus())
+	defer furkcore.Stop()
 	start := time.Now()
 	for time.Since(start) < *total {
 		time.Sleep(*every)
-		fmt.Printf("%5.0fs %s\n", time.Since(start).Seconds(), libxray.ObservatoryStatus())
+		fmt.Printf("%5.0fs %s\n", time.Since(start).Seconds(), furkcore.ObservatoryStatus())
 	}
 }

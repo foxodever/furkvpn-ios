@@ -36,7 +36,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/proxy"
 
-	"furkvpn/core/libxray"
+	"furkvpn/core/furkcore"
 )
 
 const (
@@ -136,7 +136,7 @@ type check struct {
 
 func state() string {
 	var checks []check
-	json.Unmarshal([]byte(libxray.ObservatoryStatus()), &checks)
+	json.Unmarshal([]byte(furkcore.ObservatoryStatus()), &checks)
 	sort.Slice(checks, func(i, j int) bool { return checks[i].Tag < checks[j].Tag })
 	var parts []string
 	for _, c := range checks {
@@ -250,7 +250,7 @@ func main() {
 	}
 	raw, _ := json.Marshal(cfg)
 	options, _ := json.Marshal(map[string]any{"logLevel": *logLevel, "routing": map[string]any{"enabled": false}, "fallback": *fallback})
-	built, err := libxray.BuildTunnelConfig(string(raw), string(options))
+	built, err := furkcore.BuildTunnelConfig(string(raw), string(options))
 	must(err)
 	cfg = map[string]any{}
 	dec = json.NewDecoder(strings.NewReader(built))
@@ -277,24 +277,24 @@ func main() {
 	}
 	routing["rules"] = append([]any{map[string]any{"type": "field", "inboundTag": []any{"dns-in"}, "outboundTag": dnsTag}}, rules...)
 	if *nowait {
-		libxray.SkipStartWait(true)
+		furkcore.SkipStartWait(true)
 	}
 	out, _ := json.Marshal(cfg)
 	starting := time.Now()
-	must(libxray.Start(string(out), -1))
+	must(furkcore.Start(string(out), -1))
 	defer func() {
 		stopping := time.Now()
-		libxray.Stop()
+		furkcore.Stop()
 		fmt.Printf("\ncore stopped in %d ms\n", time.Since(stopping).Milliseconds())
 	}()
 	begin := time.Now()
-	fmt.Printf("core started in %d ms, waited for the first route: %s\n", begin.Sub(starting).Milliseconds(), libxray.StartWait())
+	fmt.Printf("core started in %d ms, waited for the first route: %s\n", begin.Sub(starting).Milliseconds(), furkcore.StartWait())
 
 	// The app's rounds of checks (driveAutoSelectChecks): Xray makes the first one as it starts.
 	go func() {
 		for {
 			time.Sleep(*rechecks)
-			libxray.RecheckServers()
+			furkcore.RecheckServers()
 		}
 	}()
 
