@@ -11,6 +11,13 @@ struct OnboardingView: View {
     @State private var scanning = false
     @State private var signingIn = false
     @State private var subscribing = false
+    /**
+     * A key typed in the sheet or read by the scanner, kept until that is off the screen and given to the app
+     * only then. Given at once, the app's alert about it («Отправить ключ на телевизор?», «Заменить ключ?»,
+     * «Ключ не добавлен») came up while the sheet or the scanner was still leaving, and UIKit ended the app
+     * on that: the crash reports of 1.3.5 (22), 1.3.6 (33) and (39), "вылетает после сканирования".
+     */
+    @State private var handedKey: String?
 
     var body: some View {
         GeometryReader { geo in
@@ -43,17 +50,24 @@ struct OnboardingView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .disabled(model.importing)
         }
-        .sheet(isPresented: $manual) { ManualKeySheet { model.submitKey($0) } }
+        .sheet(isPresented: $manual, onDismiss: submitHandedKey) { ManualKeySheet { handedKey = $0 } }
         .sheet(isPresented: $signingIn) { SignInSheet().environmentObject(model) }
         #if PURCHASES
         .sheet(isPresented: $subscribing) { SubscribeSheet().environmentObject(model) }
         #endif
-        .fullScreenCover(isPresented: $scanning) {
-            ScannerView(title: "Сканирование QR-кода", hint: "Наведите камеру на QR-код с ключом") { model.submitKey($0) }
+        .fullScreenCover(isPresented: $scanning, onDismiss: submitHandedKey) {
+            ScannerView(title: "Сканирование QR-кода", hint: "Наведите камеру на QR-код с ключом") { handedKey = $0 }
         }
         #if DEMO
         .onAppear { signingIn = Demo.signIn }
         #endif
+    }
+
+    /** The sheet or the scanner is gone: the key it left goes to the app now. */
+    private func submitHandedKey() {
+        guard let key = handedKey else { return }
+        handedKey = nil
+        model.submitKey(key)
     }
 
     private var greeting: some View {

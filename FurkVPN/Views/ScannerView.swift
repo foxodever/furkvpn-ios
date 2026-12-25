@@ -8,6 +8,8 @@ import UIKit
 /**
  * Full-screen QR scanner: a key, or the code on the FurkVPN TV screen. The camera fills the screen,
  * dimmed around the frame; a photo from the gallery works too (also when there is no camera).
+ * [onCode] is called while the scanner is leaving the screen: the one who shows it keeps the code until it
+ * is gone (the cover's onDismiss) before anything that may bring an alert up.
  */
 struct ScannerView: View {
     var title: String

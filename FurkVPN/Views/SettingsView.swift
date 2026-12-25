@@ -12,6 +12,13 @@ struct SettingsView: View {
     @State private var scanningTv = false
     /** «Kill switch» has just been turned on: what it does and what it can't. */
     @State private var killSwitchInfo = false
+    /**
+     * A key typed in the sheet or read by the scanner, kept until that is off the screen and given to the app
+     * only then. Given at once, the app's alert about it («Отправить ключ на телевизор?», «Заменить ключ?»,
+     * «Ключ не добавлен») came up while the sheet or the scanner was still leaving, and UIKit ended the app
+     * on that: the crash reports of 1.3.5 (22), 1.3.6 (33) and (39), "вылетает после сканирования".
+     */
+    @State private var handedKey: String?
     @AppStorage(GlassStyle.key, store: Store.defaults) private var glassStyle = GlassStyle.liquid.rawValue
 
     var body: some View {
@@ -150,10 +157,10 @@ struct SettingsView: View {
             } message: {
                 Text(killSwitchMessage)
             }
-            .sheet(isPresented: $manual) { ManualKeySheet { model.submitKey($0) } }
-            .fullScreenCover(isPresented: $scanningTv) {
+            .sheet(isPresented: $manual, onDismiss: submitHandedKey) { ManualKeySheet { handedKey = $0 } }
+            .fullScreenCover(isPresented: $scanningTv, onDismiss: submitHandedKey) {
                 ScannerView(title: "Подключить телевизор", hint: "Наведите камеру телефона на QR-код на экране телевизора") {
-                    model.submitKey($0)
+                    handedKey = $0
                 }
             }
             .keyAlerts()
@@ -161,6 +168,13 @@ struct SettingsView: View {
         }
         .navigationViewStyle(.stack)
         .sheetGlass()
+    }
+
+    /** The sheet or the scanner is gone: the key it left goes to the app now. */
+    private func submitHandedKey() {
+        guard let key = handedKey else { return }
+        handedKey = nil
+        model.submitKey(key)
     }
 
     /** What the app's kill switch can't do, iOS's own switch can: it brings the VPN back when iOS itself has stopped it. */
@@ -214,6 +228,8 @@ private struct DiagnosticsView: View {
     @State private var core: String?
     @State private var loading = false
     @State private var debugMode = Store.debugMode
+    /** Where the app stood the last time it stopped answering (HangWatch.swift); nil when it never did. */
+    @State private var hang = HangReport.last
 
     private func loadCore() async {
         loading = true
@@ -250,6 +266,14 @@ private struct DiagnosticsView: View {
                 }
                 Button(loading ? "Загрузка…" : "Обновить") { Task { await loadCore() } }.disabled(loading)
             }
+            Section(header: Text("Зависания приложения"),
+                    footer: Text(hang == nil ? "Если приложение перестанет отвечать на три секунды и дольше, здесь появится, где оно стояло. Запись остаётся и после того, как приложение закрылось." : "Пришлите этот текст в поддержку: по нему видно, на чём приложение остановилось.")) {
+                if let hang {
+                    Text(hang).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+                } else {
+                    Text("Не было").foregroundColor(.secondary)
+                }
+            }
             Section(footer: Text("Для отладки. Включите и подключите VPN: через 15 секунд он сам отключится и покажет отчёт расширения в «Последней ошибке» выше. Режим действует на одно подключение и потом выключается сам.")) {
                 Toggle("Режим отладки VPN", isOn: $debugMode)
                     .onChange(of: debugMode) { Store.debugMode = $0 }
@@ -257,6 +281,7 @@ private struct DiagnosticsView: View {
             Section {
                 Button("Скопировать всё") {
                     UIPasteboard.general.string = rows.map { "\($0.0): \($0.1)" }.joined(separator: "\n") + "\n\n" + (core ?? "")
+                        + (hang.map { "\n\nЗависание приложения:\n" + $0 } ?? "")
                     model.show("Скопировано")
                 }
             }

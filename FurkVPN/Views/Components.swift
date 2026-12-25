@@ -342,6 +342,24 @@ struct ManualKeySheet: View {
     }
 }
 
+/** What is moving on the screen, as UIKit has it under SwiftUI. */
+enum Transitions {
+    /** A sheet, the scanner or an alert is on its way in or out, or a screen is being pushed or popped. */
+    @MainActor static var underWay: Bool {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let scene = scene as? UIWindowScene else { continue }
+            for window in scene.windows {
+                var controller = window.rootViewController
+                while let current = controller {
+                    if current.isBeingPresented || current.isBeingDismissed || current.transitionCoordinator != nil { return true }
+                    controller = current.presentedViewController
+                }
+            }
+        }
+        return false
+    }
+}
+
 /** Alerts shared by the welcome screen, the settings and the sheets of the account: key errors, "replace the key?", another account found. */
 struct KeyAlerts: ViewModifier {
     @EnvironmentObject private var model: AppModel

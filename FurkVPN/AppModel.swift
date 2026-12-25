@@ -232,6 +232,9 @@ final class AppModel: ObservableObject {
      * state — once the VPN profile has been read: before that the state is idle whatever the VPN does. The
      * tunnel extension writes its own changes too (on, off, another server), for when the app isn't running.
      */
+    /** One change of the widgets' state at a time, in the order they were made. */
+    private static let widgetQueue = DispatchQueue(label: "com.furkvpn.widgets", qos: .utility)
+
     private func watchWidgets() {
         #if DEMO
         if Demo.on { return }
@@ -254,18 +257,26 @@ final class AppModel: ObservableObject {
                         plan = "Ваша подписка"
                     }
                 }
-                WidgetState.change { s in
-                    s.hasKey = subscription != nil
-                    s.server = server?.displayName
-                    s.plan = plan
-                    s.expires = expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
-                    s.endless = subscription != nil && expiresAt == nil && !isFree
-                    switch state {
-                    case .connected(let since):
-                        s.vpn = .on
-                        s.since = since
-                    case .connecting: s.vpn = .connecting
-                    case .idle, .stopping: s.vpn = .off
+                let hasKey = subscription != nil
+                let serverName = server?.displayName
+                let expires = expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+                let planName = plan
+                // Not on the main thread: the state is kept in the keychain, and the keychain's calls wait for
+                // another process — the screen stood still for as long as that one took to answer.
+                AppModel.widgetQueue.async {
+                    WidgetState.change { s in
+                        s.hasKey = hasKey
+                        s.server = serverName
+                        s.plan = planName
+                        s.expires = expires
+                        s.endless = hasKey && expires == nil && !isFree
+                        switch state {
+                        case .connected(let since):
+                            s.vpn = .on
+                            s.since = since
+                        case .connecting: s.vpn = .connecting
+                        case .idle, .stopping: s.vpn = .off
+                        }
                     }
                 }
             }
@@ -410,7 +421,22 @@ final class AppModel: ObservableObject {
         } else if isCurrentKey(key) {
             Task { await accountChanged() }
         } else {
-            otherAccountKey = key
+            alertWhenSettled { self.otherAccountKey = key }
+        }
+    }
+
+    /**
+     * Brings an alert of the key's up (keyError, pendingReplace, tvSend, otherAccountKey) once nothing on the
+     * screen is on its way in or out. What asks for one is often a sheet or the scanner closing in the same
+     * step — "the code is read: close, and send it" — and an alert that came up while they were still leaving
+     * ended the app in UIKit (+[UIAlertController _alertControllerContainedInViewController:]: the TestFlight
+     * crash reports of 1.3.5 (22), 1.3.6 (33) and (39), "вылетает после сканирования QR"). At least a tenth
+     * of a second later than asked, three seconds at the most (waitUntilSettled).
+     */
+    private func alertWhenSettled(_ alert: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            await waitUntilSettled { Transitions.underWay }
+            alert()
         }
     }
 
@@ -421,7 +447,7 @@ final class AppModel: ObservableObject {
             planAfterImport = answer.newAccount == true
             submitKey(key)
         } else if answer.sameAccount == false {
-            otherAccountKey = key
+            alertWhenSettled { self.otherAccountKey = key }
         } else {
             Task { await accountChanged() }
         }
@@ -434,7 +460,7 @@ final class AppModel: ObservableObject {
         if case let .ok(key) = Core.parseKey(text, allowedHosts: config.allowedSubscriptionHosts) {
             importKey(key)
         } else {
-            keyError = "Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN."
+            alertWhenSettled { self.keyError = "Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN." }
         }
     }
 
@@ -454,22 +480,22 @@ final class AppModel: ObservableObject {
         // The QR code of a TV (scanned here or opened from the camera app): send it our key.
         if let code = Core.tvCode(text) {
             if subscription == nil {
-                keyError = "Это QR-код телевизора. Сначала добавьте ключ на этом телефоне, а потом отсканируйте код ещё раз"
+                alertWhenSettled { self.keyError = "Это QR-код телевизора. Сначала добавьте ключ на этом телефоне, а потом отсканируйте код ещё раз" }
             } else {
-                tvSend = code
+                alertWhenSettled { self.tvSend = code }
             }
             return
         }
         switch Core.parseKey(text, allowedHosts: config.allowedSubscriptionHosts) {
-        case .empty: keyError = "В буфере обмена пусто. Скопируйте ключ и попробуйте снова."
-        case .notALink: keyError = "Это не похоже на ключ. Скопируйте ссылку целиком — она начинается с https://"
-        case .foreign: keyError = "Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN."
+        case .empty: alertWhenSettled { self.keyError = "В буфере обмена пусто. Скопируйте ключ и попробуйте снова." }
+        case .notALink: alertWhenSettled { self.keyError = "Это не похоже на ключ. Скопируйте ссылку целиком — она начинается с https://" }
+        case .foreign: alertWhenSettled { self.keyError = "Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN." }
         case let .ok(key):
             if let current = subscription {
                 if current.url == key.url {
                     refreshSubscription(showMessage: true)
                 } else {
-                    pendingReplace = key
+                    alertWhenSettled { self.pendingReplace = key }
                 }
             } else {
                 importKey(key)
@@ -518,7 +544,8 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 planAfterImport = false
-                keyError = (error as? LocalizedError)?.errorDescription ?? SubscriptionError.network(error).errorDescription
+                let message = (error as? LocalizedError)?.errorDescription ?? SubscriptionError.network(error).errorDescription
+                alertWhenSettled { self.keyError = message }
             }
         }
     }

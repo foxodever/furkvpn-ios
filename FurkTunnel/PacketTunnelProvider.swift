@@ -177,9 +177,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let compatRecheckAfter: TimeInterval = 20
     private static let autoCheckInterval = 10
     private static let healthRestartMin: TimeInterval = 120
+    /**
+     * Asleep this long, the connections to the servers are dead: the core starts afresh. Five minutes is how
+     * long a server keeps a connection nothing goes through (Xray's connIdle, 300 s unless the server's
+     * config says otherwise), and nothing went through any of them while this process stood still.
+     */
     private static let longSleep: TimeInterval = 5 * 60
-    /** Asleep this long, the connections to the servers are dead for sure: the core starts afresh. */
-    private static let deadSleep: TimeInterval = 30 * 60
     private static let autoBestMaxAge: TimeInterval = 10 * 60
     private static let whitelistInterval = 5 * 60
     /** A restart of the core that failed is tried again after these pauses (as in the Android app). */
@@ -437,10 +440,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /**
      * Awake after [seconds] asleep — iOS said so (wake), or the network timer saw the clock jump: a Mac with
-     * its lid closed doesn't always say. After a long sleep the connections to the servers may be dead (the
-     * operator or the router dropped them): auto-select's servers are checked now instead of at its next round.
-     * After a very long one they are dead for sure, the pooled ones too (XHTTP, gRPC), and new requests would
-     * hang on them for minutes — the VPN "didn't work" after a Mac had slept for hours: the core starts afresh.
+     * its lid closed doesn't always say. After five minutes the servers have closed every connection this
+     * process had, the pooled ones too (XHTTP, gRPC), but nothing told it: on a network that drops what is left
+     * of them without a word, new requests hang on them for minutes — the VPN "didn't work" after a Mac had
+     * its lid closed, and came back only with another network. The core starts afresh: no connection that
+     * still worked is lost by it. (Up to 1.3.6 (40) only after half an hour; between five minutes and that,
+     * auto-select's servers were checked again and a single server was left as it was.)
      */
     private func woke(after seconds: TimeInterval) {
         guard seconds >= Self.longSleep else { return }
@@ -448,11 +453,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard Date().timeIntervalSince(self.lastWoke) > 60 else { return }
             self.lastWoke = Date()
             FurkcoreDebugNote("awake after \(Int(seconds / 60)) min asleep")
-            if seconds >= Self.deadSleep, self.running, !self.reloading, !self.stopping {
+            if self.running, !self.reloading, !self.stopping {
                 self.lastHealthRestart = Date()
                 self.restartCore("awake after a long sleep")
-            } else {
-                self.checkAutoSelect(afterSleep: true)
             }
             self.scheduleWhitelistCheck(after: 3)
         }
@@ -891,10 +894,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         networkWork = work
         queue.asyncAfter(deadline: .now() + (now.isEmpty ? Self.networkSettle : Self.newNetworkSettle), execute: work)
-    }
-
-    private func checkAutoSelect(afterSleep: Bool) {
-        healthQueue.async { [weak self] in self?.checkAutoSelectNow(afterSleep: afterSleep) }
     }
 
     /**

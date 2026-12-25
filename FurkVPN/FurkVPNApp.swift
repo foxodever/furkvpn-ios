@@ -6,6 +6,11 @@ struct FurkVPNApp: App {
     @StateObject private var model = AppModel()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        // Where the main thread stands when the app stops answering (Settings → Диагностика).
+        HangReport.start()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
