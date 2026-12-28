@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xtls/xray-core/features/routing"
 )
 
 // Calls for the iOS app (Swift through gomobile): no error values or numbers paired with errors,
@@ -111,7 +113,10 @@ func SetMemoryLimit(mb int32, gcPercent int32) {
 
 type autoSelectHealth struct {
 	mu sync.Mutex
-	// Auto-select servers that were carrying traffic at the last look (the two fastest).
+	// Auto-select servers that connections of this core may be on: every one its balancers chose at a look
+	// and that hasn't been lost since. The balancers' choice, not "the two fastest": a balancer with costs
+	// keeps its reserve servers out of use however quick they are, and a reserve that came and went restarted
+	// the core every five minutes with all traffic on another server (1.3.6 (41), a Mac's log).
 	inUse []string
 	// The last time all its servers were checked out of turn (RecheckServers).
 	lastRecheck time.Time
@@ -141,8 +146,33 @@ type autoSelectResult struct {
 // phone may have slept with dead connections) and returns JSON: {"restart": true when a server it
 // used stopped answering or none answers, "best": the fastest server answering now, or ""}.
 func AutoSelectCheck(afterSleep bool) string {
-	b, _ := json.Marshal(autoSelect.check(afterSleep, observatoryChecks, RecheckServers))
+	b, _ := json.Marshal(autoSelect.check(afterSleep, observatoryChecks, balancerTargets, RecheckServers))
 	return string(b)
+}
+
+// balancerTargets lists the servers the running core's balancers send new connections to now: their own
+// choice, by their strategy and its costs. Not the servers of «Через VPN» (see observatoryChecks).
+func balancerTargets() []string {
+	mu.Lock()
+	inst, balancers := instance, instanceBalancers
+	mu.Unlock()
+	if inst == nil {
+		return nil
+	}
+	router, ok := inst.GetFeature(routing.RouterType()).(routing.BalancerPrincipleTarget)
+	if !ok {
+		return nil
+	}
+	var targets []string
+	for _, balancer := range balancers {
+		found, _ := router.GetPrincipleTarget(balancer)
+		for _, tag := range found {
+			if tag != "" && !strings.HasPrefix(tag, routePrefix) {
+				targets = append(targets, tag)
+			}
+		}
+	}
+	return targets
 }
 
 func observatoryChecks() []serverCheck {
@@ -165,7 +195,9 @@ func observatoryChecks() []serverCheck {
 	return own
 }
 
-func (h *autoSelectHealth) check(afterSleep bool, observe func() []serverCheck, recheck func()) autoSelectResult {
+// check: observe gives the last checks of the servers, picks the servers the balancers choose now (nil when
+// they can't tell: then the fastest that answer count, as a balancer without costs chooses).
+func (h *autoSelectHealth) check(afterSleep bool, observe func() []serverCheck, picks func() []string, recheck func()) autoSelectResult {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if afterSleep {
@@ -181,7 +213,7 @@ func (h *autoSelectHealth) check(afterSleep bool, observe func() []serverCheck, 
 		// One failed check can be a hiccup: look again before dropping connections — but not again so soon
 		// (recheckEvery); until then nothing is decided.
 		if time.Since(h.lastRecheck) < recheckEvery {
-			return autoSelectResult{Best: bestOf(checks)}
+			return autoSelectResult{Best: bestOf(chosen(picks(), checks), checks)}
 		}
 		recheck()
 		h.lastRecheck = time.Now()
@@ -191,16 +223,44 @@ func (h *autoSelectHealth) check(afterSleep bool, observe func() []serverCheck, 
 		lost = h.lost(lost, checks)
 	}
 	alive := aliveByDelay(checks)
-	var result autoSelectResult
-	if len(alive) > 0 {
-		result.Best = alive[0].Tag
+	now := chosen(picks(), checks)
+	// The lost ones are told once: the restart that follows takes their connections off them.
+	var inUse []string
+	for _, tag := range append(h.inUse, now...) {
+		if !contains(lost, tag) && !contains(inUse, tag) {
+			inUse = append(inUse, tag)
+		}
 	}
-	h.inUse = nil
-	for i := 0; i < len(alive) && i < 2; i++ {
-		h.inUse = append(h.inUse, alive[i].Tag)
+	h.inUse = inUse
+	return autoSelectResult{Restart: len(lost) > 0 || len(alive) == 0, Best: bestOf(now, checks)}
+}
+
+// chosen returns the servers that take new connections now: those of picks that answer, or, when the balancers
+// can't tell their choice, the fastest one that answers.
+func chosen(picks []string, checks []serverCheck) []string {
+	alive := aliveByDelay(checks)
+	var out []string
+	for _, tag := range picks {
+		for _, c := range alive {
+			if c.Tag == tag {
+				out = append(out, tag)
+				break
+			}
+		}
 	}
-	result.Restart = len(lost) > 0 || len(alive) == 0
-	return result
+	if len(picks) == 0 && len(alive) > 0 {
+		out = []string{alive[0].Tag}
+	}
+	return out
+}
+
+func contains(tags []string, tag string) bool {
+	for _, t := range tags {
+		if t == tag {
+			return true
+		}
+	}
+	return false
 }
 
 // aliveByDelay returns the servers that answer, fastest first.
@@ -215,7 +275,12 @@ func aliveByDelay(checks []serverCheck) []serverCheck {
 	return alive
 }
 
-func bestOf(checks []serverCheck) string {
+// bestOf names the server to start the next core with: the balancers' choice, or, when they have none, the
+// fastest one that answers.
+func bestOf(chosen []string, checks []serverCheck) string {
+	if len(chosen) > 0 {
+		return chosen[0]
+	}
 	if alive := aliveByDelay(checks); len(alive) > 0 {
 		return alive[0].Tag
 	}

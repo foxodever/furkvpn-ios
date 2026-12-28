@@ -196,7 +196,6 @@ struct PlanSheet: View {
         } message: {
             Text(message ?? "")
         }
-        .keyAlerts()
         .toast($model.toast)
     }
 
@@ -583,7 +582,6 @@ struct SubscribeSheet: View {
         }
         .sheetGlass()
         .task { load() }
-        .keyAlerts()
         .toast($model.toast)
     }
 

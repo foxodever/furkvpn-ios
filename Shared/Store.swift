@@ -279,6 +279,12 @@ enum Store {
         set { defaults.set(newValue, forKey: "tunnelStop") }
     }
 
+    /** How the last try to bring back a window that a Mac left "in the background" went (BackgroundWindow.swift), for Settings → Диагностика. */
+    static var stuckWindow: String? {
+        get { defaults.string(forKey: "stuckWindow") }
+        set { defaults.set(newValue, forKey: "stuckWindow") }
+    }
+
     static func tunnelError(since: Date) -> String? {
         guard let dict = defaults.dictionary(forKey: "tunnelError"), let message = dict["message"] as? String,
               let at = dict["at"] as? Double, at >= since.timeIntervalSince1970 - 1 else { return nil }

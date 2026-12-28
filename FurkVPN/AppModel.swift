@@ -29,10 +29,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var pinging = false
     @Published private(set) var importing = false
     @Published private(set) var refreshing = false
-    @Published var keyError: String?
-    @Published var pendingReplace: Core.Key?
-    /** Code of the TV that asked for this phone's key; the alert confirms sending it. */
-    @Published var tvSend: String?
     @Published var toast: String?
     @Published var routing: RoutingSettings {
         didSet {
@@ -110,8 +106,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var offer: AppOffer?
     /** The plan sheet of the main screen: the plan, who pays for it, the account. */
     @Published var planOpen = false
-    /** This Apple ID's subscription or sign-in belongs to another account: its key, offered instead of ours. */
-    @Published var otherAccountKey: String?
     #if PURCHASES
     let shop = Shop()
     #endif
@@ -421,22 +415,66 @@ final class AppModel: ObservableObject {
         } else if isCurrentKey(key) {
             Task { await accountChanged() }
         } else {
-            alertWhenSettled { self.otherAccountKey = key }
+            keyAlert(.otherAccount(key))
         }
     }
 
+    /** What the app asks or says about a key, in an alert. */
+    private enum KeyAlert {
+        /** «Ключ не добавлен», and why. */
+        case error(String)
+        /** «Заменить ключ?»: another key was given to an app that has one. */
+        case replace(Core.Key)
+        /** «Отправить ключ на телевизор?»: the code from the TV's screen. */
+        case tv(String)
+        /** «Найден другой аккаунт»: this Apple ID's subscription or sign-in belongs to it; its key, offered instead of ours. */
+        case otherAccount(String)
+    }
+
     /**
-     * Brings an alert of the key's up (keyError, pendingReplace, tvSend, otherAccountKey) once nothing on the
-     * screen is on its way in or out. What asks for one is often a sheet or the scanner closing in the same
-     * step — "the code is read: close, and send it" — and an alert that came up while they were still leaving
-     * ended the app in UIKit (+[UIAlertController _alertControllerContainedInViewController:]: the TestFlight
-     * crash reports of 1.3.5 (22), 1.3.6 (33) and (39), "вылетает после сканирования QR"). At least a tenth
-     * of a second later than asked, three seconds at the most (waitUntilSettled).
+     * Brings an alert about a key up, over whatever is on the screen (TopAlert), once nothing there is on its
+     * way in or out. What asks for one is often a sheet or the scanner closing in the same step — "the code is
+     * read: close, and send it" — and an alert can't come up over what is leaving. At least a tenth of a second
+     * later than asked (waitUntilSettled); then another alert or a sheet still in the way gets a minute to be
+     * gone, and after that the alert is dropped.
      */
-    private func alertWhenSettled(_ alert: @escaping @MainActor () -> Void) {
+    private func keyAlert(_ alert: KeyAlert) {
         Task { @MainActor in
             await waitUntilSettled { Transitions.underWay }
-            alert()
+            for _ in 0..<200 {
+                if present(alert) { return }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+    }
+
+    /** False when the alert can't come up now (TopAlert.show). */
+    private func present(_ alert: KeyAlert) -> Bool {
+        switch alert {
+        case let .error(message):
+            return TopAlert.show(title: "Ключ не добавлен", message: message, choices: [
+                TopAlert.Choice("Открыть бота") { [weak self] in openLink(self?.config.telegramBotUrl) },
+                TopAlert.Choice("Закрыть", style: .cancel),
+            ])
+        case let .replace(key):
+            return TopAlert.show(title: "Заменить ключ?", message: "Текущий ключ будет заменён новым.", choices: [
+                TopAlert.Choice("Заменить", style: .destructive) { [weak self] in self?.importKey(key) },
+                TopAlert.Choice("Отмена", style: .cancel),
+            ])
+        case let .tv(code):
+            // "ABC123" → "ABC 123": easier to compare with the TV's screen.
+            let shown = code.count == 6 ? String(code.prefix(3)) + " " + String(code.suffix(3)) : code
+            return TopAlert.show(title: "Отправить ключ на телевизор?",
+                                 message: "Телевизор с кодом \(shown) подключится к вашей подписке FurkVPN.", choices: [
+                TopAlert.Choice("Отправить") { [weak self] in self?.sendToTv(code) },
+                TopAlert.Choice("Отмена", style: .cancel),
+            ])
+        case let .otherAccount(key):
+            return TopAlert.show(title: "Найден другой аккаунт",
+                                 message: "Подписка App Store или вход через Apple привязаны к другому аккаунту FurkVPN. Перейти на него? Ключ в приложении заменится.", choices: [
+                TopAlert.Choice("Перейти на него") { [weak self] in self?.switchToOtherAccount(key) },
+                TopAlert.Choice("Остаться", style: .cancel),
+            ])
         }
     }
 
@@ -447,20 +485,18 @@ final class AppModel: ObservableObject {
             planAfterImport = answer.newAccount == true
             submitKey(key)
         } else if answer.sameAccount == false {
-            alertWhenSettled { self.otherAccountKey = key }
+            keyAlert(.otherAccount(key))
         } else {
             Task { await accountChanged() }
         }
     }
 
-    /** The person agreed to move to the other account (otherAccountKey). */
-    func switchToOtherAccount() {
-        guard let text = otherAccountKey else { return }
-        otherAccountKey = nil
+    /** The person agreed to move to the other account: its key. */
+    private func switchToOtherAccount(_ text: String) {
         if case let .ok(key) = Core.parseKey(text, allowedHosts: config.allowedSubscriptionHosts) {
             importKey(key)
         } else {
-            alertWhenSettled { self.keyError = "Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN." }
+            keyAlert(.error("Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN."))
         }
     }
 
@@ -480,33 +516,27 @@ final class AppModel: ObservableObject {
         // The QR code of a TV (scanned here or opened from the camera app): send it our key.
         if let code = Core.tvCode(text) {
             if subscription == nil {
-                alertWhenSettled { self.keyError = "Это QR-код телевизора. Сначала добавьте ключ на этом телефоне, а потом отсканируйте код ещё раз" }
+                keyAlert(.error("Это QR-код телевизора. Сначала добавьте ключ на этом телефоне, а потом отсканируйте код ещё раз"))
             } else {
-                alertWhenSettled { self.tvSend = code }
+                keyAlert(.tv(code))
             }
             return
         }
         switch Core.parseKey(text, allowedHosts: config.allowedSubscriptionHosts) {
-        case .empty: alertWhenSettled { self.keyError = "В буфере обмена пусто. Скопируйте ключ и попробуйте снова." }
-        case .notALink: alertWhenSettled { self.keyError = "Это не похоже на ключ. Скопируйте ссылку целиком — она начинается с https://" }
-        case .foreign: alertWhenSettled { self.keyError = "Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN." }
+        case .empty: keyAlert(.error("В буфере обмена пусто. Скопируйте ключ и попробуйте снова."))
+        case .notALink: keyAlert(.error("Это не похоже на ключ. Скопируйте ссылку целиком — она начинается с https://"))
+        case .foreign: keyAlert(.error("Это не ключ FurkVPN. В приложение можно добавить только ключ FurkVPN."))
         case let .ok(key):
             if let current = subscription {
                 if current.url == key.url {
                     refreshSubscription(showMessage: true)
                 } else {
-                    alertWhenSettled { self.pendingReplace = key }
+                    keyAlert(.replace(key))
                 }
             } else {
                 importKey(key)
             }
         }
-    }
-
-    func confirmReplace() {
-        guard let key = pendingReplace else { return }
-        pendingReplace = nil
-        importKey(key)
     }
 
     private func importKey(_ key: Core.Key) {
@@ -545,7 +575,7 @@ final class AppModel: ObservableObject {
             } catch {
                 planAfterImport = false
                 let message = (error as? LocalizedError)?.errorDescription ?? SubscriptionError.network(error).errorDescription
-                alertWhenSettled { self.keyError = message }
+                if let message = message { keyAlert(.error(message)) }
             }
         }
     }
@@ -654,9 +684,9 @@ final class AppModel: ObservableObject {
 
     // MARK: TV
 
-    func confirmTvSend() {
-        guard let code = tvSend, let key = subscription?.url else { return }
-        tvSend = nil
+    /** The person agreed to send this phone's key to the TV that shows [code]. */
+    private func sendToTv(_ code: String) {
+        guard let key = subscription?.url else { return }
         Task {
             var status = 0
             if let url = URL(string: Http.apiBase + "/api/v1/tv/send") {

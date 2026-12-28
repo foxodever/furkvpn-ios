@@ -33,6 +33,8 @@ import (
 var (
 	mu       sync.Mutex
 	instance *core.Instance
+	// The balancers of the config that instance runs (balancerTargets).
+	instanceBalancers []string
 )
 
 // Xray keeps some state per process rather than per instance: the log handler, and the DNS client
@@ -130,6 +132,7 @@ func Start(configJSON string, tunFd int32) error {
 		}
 	}
 	instance = inst
+	instanceBalancers = balancerTags(parsed)
 	return nil
 }
 
@@ -146,6 +149,7 @@ func Stop() error {
 	running.Store(nil)
 	err := instance.Close()
 	instance = nil
+	instanceBalancers = nil
 	_ = os.Unsetenv(platform.TunFdKey)
 	return err
 }

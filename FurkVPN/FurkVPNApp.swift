@@ -23,7 +23,11 @@ struct FurkVPNApp: App {
                 .onChange(of: scenePhase) { phase in
                     if phase == .active { model.onResume() }
                 }
-                .onAppear { MacWindow.configure() }
+                .onAppear {
+                    MacWindow.configure()
+                    // A Mac may leave the window "in the background" after a wake: it is brought back.
+                    BackgroundWindow.watch()
+                }
         }
         .commands { AppCommands(model: model, vpn: model.vpn) }
     }

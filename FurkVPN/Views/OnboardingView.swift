@@ -13,9 +13,8 @@ struct OnboardingView: View {
     @State private var subscribing = false
     /**
      * A key typed in the sheet or read by the scanner, kept until that is off the screen and given to the app
-     * only then. Given at once, the app's alert about it («Отправить ключ на телевизор?», «Заменить ключ?»,
-     * «Ключ не добавлен») came up while the sheet or the scanner was still leaving, and UIKit ended the app
-     * on that: the crash reports of 1.3.5 (22), 1.3.6 (33) and (39), "вылетает после сканирования".
+     * only then: the app's alert about it («Отправить ключ на телевизор?», «Заменить ключ?», «Ключ не
+     * добавлен») can't come up over a sheet or a scanner that is still leaving (TopAlert).
      */
     @State private var handedKey: String?
 

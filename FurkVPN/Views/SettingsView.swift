@@ -14,9 +14,8 @@ struct SettingsView: View {
     @State private var killSwitchInfo = false
     /**
      * A key typed in the sheet or read by the scanner, kept until that is off the screen and given to the app
-     * only then. Given at once, the app's alert about it («Отправить ключ на телевизор?», «Заменить ключ?»,
-     * «Ключ не добавлен») came up while the sheet or the scanner was still leaving, and UIKit ended the app
-     * on that: the crash reports of 1.3.5 (22), 1.3.6 (33) and (39), "вылетает после сканирования".
+     * only then: the app's alert about it («Отправить ключ на телевизор?», «Заменить ключ?», «Ключ не
+     * добавлен») can't come up over a sheet or a scanner that is still leaving (TopAlert).
      */
     @State private var handedKey: String?
     @AppStorage(GlassStyle.key, store: Store.defaults) private var glassStyle = GlassStyle.liquid.rawValue
@@ -163,7 +162,6 @@ struct SettingsView: View {
                     handedKey = $0
                 }
             }
-            .keyAlerts()
             .toast($model.toast)
         }
         .navigationViewStyle(.stack)
@@ -230,6 +228,8 @@ private struct DiagnosticsView: View {
     @State private var debugMode = Store.debugMode
     /** Where the app stood the last time it stopped answering (HangWatch.swift); nil when it never did. */
     @State private var hang = HangReport.last
+    /** How the last try to bring back a window that a Mac left "in the background" went (BackgroundWindow.swift); nil when none was made. */
+    @State private var stuckWindow = Store.stuckWindow
 
     private func loadCore() async {
         loading = true
@@ -274,6 +274,14 @@ private struct DiagnosticsView: View {
                     Text("Не было").foregroundColor(.secondary)
                 }
             }
+            if Platform.isMac {
+                Section(header: Text("Окно после сна"),
+                        footer: Text("После пробуждения Mac окно приложения иногда остаётся «в фоне»: прокручивается, но кнопки не работают. Приложение замечает это по первому движению мыши и пробует вернуть окно; здесь видно, чем это кончилось в последний раз.")) {
+                    Text(stuckWindow ?? "Не застревало").foregroundColor(stuckWindow == nil ? .secondary : .primary)
+                        .font(.subheadline).textSelection(.enabled)
+                    Text("Сейчас: \(BackgroundWindow.state)").font(.caption).foregroundColor(.secondary)
+                }
+            }
             Section(footer: Text("Для отладки. Включите и подключите VPN: через 15 секунд он сам отключится и покажет отчёт расширения в «Последней ошибке» выше. Режим действует на одно подключение и потом выключается сам.")) {
                 Toggle("Режим отладки VPN", isOn: $debugMode)
                     .onChange(of: debugMode) { Store.debugMode = $0 }
@@ -282,6 +290,7 @@ private struct DiagnosticsView: View {
                 Button("Скопировать всё") {
                     UIPasteboard.general.string = rows.map { "\($0.0): \($0.1)" }.joined(separator: "\n") + "\n\n" + (core ?? "")
                         + (hang.map { "\n\nЗависание приложения:\n" + $0 } ?? "")
+                        + (Platform.isMac ? "\n\nОкно после сна: \(stuckWindow ?? "не застревало"), сейчас \(BackgroundWindow.state)" : "")
                     model.show("Скопировано")
                 }
             }

@@ -13,7 +13,6 @@ struct RootView: View {
                 HomeView()
             }
         }
-        .keyAlerts()
         .toast($model.toast)
         .accessibilityHidden(model.consent == .ask)
         // Asked over the screen before anything is sent anywhere.

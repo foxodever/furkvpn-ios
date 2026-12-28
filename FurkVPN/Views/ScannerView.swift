@@ -58,6 +58,8 @@ struct ScannerView: View {
         .onAppear { camera.start() }
         .onDisappear { camera.stop() }
         .onReceive(camera.$code.compactMap { $0 }) { code in
+            // The code is told again every time the scanner is drawn anew: it is handed over once.
+            guard camera.firstTime() else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             dismiss()
             onCode(code)
@@ -110,6 +112,18 @@ final class QRCamera: NSObject, ObservableObject, AVCaptureMetadataOutputObjects
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "com.furkvpn.scanner")
     private var configured = false
+    private var handedOver = false
+
+    /**
+     * True the first time it is asked. The scanner's view hears [code] anew whenever SwiftUI draws it again (a
+     * published value is told to every new listener), also after the one who showed the scanner has taken the
+     * code: without this the code came back as a key left over for the next sheet that closed.
+     */
+    func firstTime() -> Bool {
+        guard !handedOver else { return false }
+        handedOver = true
+        return true
+    }
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
