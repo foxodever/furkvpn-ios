@@ -13,6 +13,7 @@ struct ServerEntry: Codable, Hashable, Identifiable {
     var flag: String?
     var title: String
     var kind: ServerKind
+    /** "VLESS · TCP · TLS": not on the screen; Chain tells by it the servers that go over UDP. */
     var summary: String?
 
     var id: String { key }

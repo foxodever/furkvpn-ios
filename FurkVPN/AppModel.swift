@@ -174,7 +174,7 @@ final class AppModel: ObservableObject {
             subscription = Demo.welcome ? nil : Demo.subscription
             account = Demo.welcome ? nil : Demo.account
             pings = Demo.pings
-            selectedKey = Demo.subscription.servers.first?.key
+            selectedKey = Demo.selected?.key
             serversOnLeft = Demo.serversLeft
             Store.defaults.set(Demo.glass, forKey: GlassStyle.key)
             // No scroll bars on the screenshots (a Mac with a mouse shows them all the time).
@@ -182,6 +182,8 @@ final class AppModel: ObservableObject {
             UIScrollView.appearance().showsHorizontalScrollIndicator = false
             consent = .given
             whitelistCheck = Demo.whitelistCheck
+            // As show() says it when a check has moved the server; here it stays for the screenshot.
+            if Demo.whitelist, let server = Demo.selected { toast = "Включены белые списки — переключили на \(server.displayName)" }
             offer = Demo.offer
         }
         #endif

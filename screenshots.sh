@@ -123,6 +123,10 @@ scenarios() {
     shoot "$udid" "$prefix-$theme-1-welcome" "$display" -demo -demoWelcome
     shoot "$udid" "$prefix-$theme-2-home" "$display" -demo
     shoot "$udid" "$prefix-$theme-3-connected" "$display" -demo -demoConnected
+    # White lists come on with mobile data.
+    xcrun simctl status_bar "$udid" override --dataNetwork lte --cellularMode active --cellularBars 4 || true
+    shoot "$udid" "$prefix-$theme-9-whitelist" "$display" -demo -demoConnected -demoWhitelist
+    xcrun simctl status_bar "$udid" override --dataNetwork wifi --wifiBars 3 || true
     shoot "$udid" "$prefix-$theme-4-servers" "$display" -demo -demoConnected -demoServers
     # The whole list, the sheet pulled up (a wide screen has the list next to the main one, no sheet).
     if [ -z "$wide" ]; then shoot "$udid" "$prefix-$theme-4-full" "$display" -demo -demoConnected -demoServers -demoServersFull; fi

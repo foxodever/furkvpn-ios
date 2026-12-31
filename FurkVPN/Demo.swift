@@ -5,7 +5,7 @@ import UIKit
 /**
  * Sample data for screenshots in the iOS Simulator and on the Mac (screenshots.sh builds with the DEMO
  * flag; the IPA never contains this). Launch arguments: -demo (sample subscription), -demoWelcome (no key),
- * -demoConnected, -demoServers, -demoSettings (open that screen), -demoPlan (the plan sheet), -demoSignIn (the
+ * -demoConnected, -demoWhitelist (white lists have just come on and the app moved to the LTE server), -demoServers, -demoSettings (open that screen), -demoPlan (the plan sheet), -demoSignIn (the
  * sign-in sheet over the welcome screen), -demoServersFull (the server list's sheet
  * pulled all the way up, with -demoServers), -demoServersLeft (the list on the left of a wide window), -demoGlass liquid|matte|flat (Settings → «Стекло»; liquid without it); for the Mac -demoTheme dark|light, -demoWindow 1200x820 (the window's size in points),
  * -demoSnapshot <path> (the app saves a picture of its window there).
@@ -15,6 +15,7 @@ enum Demo {
     static var on: Bool { args.contains("-demo") }
     static var welcome: Bool { args.contains("-demoWelcome") }
     static var connected: Bool { args.contains("-demoConnected") }
+    static var whitelist: Bool { args.contains("-demoWhitelist") }
     static var servers: Bool { args.contains("-demoServers") }
     static var serversFull: Bool { args.contains("-demoServersFull") }
     static var settings: Bool { args.contains("-demoSettings") }
@@ -178,9 +179,20 @@ enum Demo {
         "🇪🇺🐭 Hysteria#1": .ok(97),
     ]
 
+    /** The server on the main screen: the first one, or the one the app moves to when white lists come on. */
+    static var selected: ServerEntry? {
+        whitelist ? subscription.servers.first { $0.kind == .auto && $0.title.contains("LTE") } : subscription.servers.first
+    }
+
     /** The white list card on the screenshots: checked a moment ago, everything works (not «Проверяем…»). */
     static var whitelistCheck: WhitelistCheck {
-        WhitelistCheck(time: Date().addingTimeInterval(-90), status: .allOk, network: "wifi",
+        if whitelist {
+            return WhitelistCheck(time: Date().addingTimeInterval(-5), status: .whitelist, network: "cellular",
+                                  blocked: [ProbeResult(url: "https://www.google.com/generate_204", host: "www.google.com", error: "TIMEOUT")],
+                                  allowed: [ProbeResult(url: "https://ya.ru", host: "ya.ru", ms: 31),
+                                            ProbeResult(url: "https://vk.com", host: "vk.com", ms: 42)])
+        }
+        return WhitelistCheck(time: Date().addingTimeInterval(-90), status: .allOk, network: "wifi",
                        blocked: [ProbeResult(url: "https://www.google.com/generate_204", host: "www.google.com", ms: 84)],
                        allowed: [ProbeResult(url: "https://ya.ru", host: "ya.ru", ms: 31),
                                  ProbeResult(url: "https://vk.com", host: "vk.com", ms: 42)])

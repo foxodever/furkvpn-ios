@@ -29,10 +29,7 @@ enum BackgroundWindow {
         // than the first move of the pointer may come.
         grace: 1, settle: 1, pause: 30,
         stuck: { scene?.activationState == .background },
-        tries: [
-            Rescue.Try(name: "сигнал о пробуждении Mac") { sayAwake() },
-            Rescue.Try(name: "запрос вывести окно вперёд") { askForward() },
-        ],
+        tries: tries,
         later: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
         now: { Date() },
         told: { outcome in
@@ -41,6 +38,15 @@ enum BackgroundWindow {
             format.dateFormat = "yyyy-MM-dd HH:mm:ss"
             Store.stuckWindow = "\(format.string(from: Date())): окно осталось «в фоне» после пробуждения. \(outcome.text)"
         })
+
+    private static var tries: [Rescue.Try] {
+        let forward = Rescue.Try(name: "запрос вывести окно вперёд") { askForward() }
+        #if PURCHASES
+        return [forward]
+        #else
+        return [Rescue.Try(name: "сигнал о пробуждении Mac") { sayAwake() }, forward]
+        #endif
+    }
 
     /** When the window is there, and again for a new one: from then on its clicks and the pointer over it are seen. */
     static func watch() {
@@ -79,7 +85,11 @@ enum BackgroundWindow {
         rescue.noticed()
     }
 
+    #if !PURCHASES
     /**
+     * Not in the build for the App Store (PURCHASES): it reaches AppKit by the names of its classes, and an app
+     * for iOS may use public interfaces only.
+     *
      * Says what AppKit says itself after a wake. "isMachineAsleep" stands beside "areDisplaysAsleep" and
      * "inactiveLoginSession" in the log, and those are NSWorkspace's three pairs of notices; if the wake's one
      * was missed, this is it. False when the process has no AppKit (an iPhone, an iPad).
@@ -90,6 +100,7 @@ enum BackgroundWindow {
         notices.post(name: Notification.Name("NSWorkspaceDidWakeNotification"), object: workspace)
         return true
     }
+    #endif
 
     /** Asks UIKit for the window again, as a click on the app's icon does. */
     private static func askForward() -> Bool {

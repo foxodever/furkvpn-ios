@@ -208,19 +208,14 @@ struct PingLabel: View {
     }
 }
 
-/** Flag, name and protocol of a server. */
+/** Flag and name of a server. */
 struct ServerTitle: View {
     var server: ServerEntry
 
     var body: some View {
         HStack(spacing: 12) {
             Text(server.flag ?? "🌐").font(.title2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(server.title).font(.body).foregroundColor(.primary).lineLimit(2)
-                if let summary = server.summary {
-                    Text(summary).font(.caption).foregroundColor(.secondary).lineLimit(1)
-                }
-            }
+            Text(server.title).font(.body).foregroundColor(.primary).lineLimit(2)
         }
     }
 }
